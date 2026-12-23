@@ -1540,8 +1540,8 @@ enum LogicChecks {
 
         // 6. 测试预设书源规范与完整性
         let presets = PresetBookSources.all
-        if presets.count != 39 {
-            errors.append("预设书源数量不为 39: \(presets.count)")
+        if presets.count != 51 {
+            errors.append("预设书源数量不为 51: \(presets.count)")
         }
         let legadoPresets = presets.filter { $0.kind == .legado }
         let xiangsePresets = presets.filter { $0.kind == .xiangse }
@@ -1963,7 +1963,19 @@ enum LogicChecks {
             ("preset-bimidu", #"<div class="media"><a href="/0/1/" title="全娱乐圈等我C位出道"></a></div>"#, "全娱乐圈等我C位出道"),
             ("preset-quanbenio", #"<div class="list2"><h3><a href="/n/doupocangqiong/"><span>斗破苍穹</span></a></h3></div>"#, "斗破苍穹"),
             ("preset-kxdu", #"<ul class="seeWell"><li><a href="/book/572/" title="斗罗大陆">马上阅读</a></li></ul>"#, "斗罗大陆"),
-            ("preset-kushuge", #"<div class="col-md-6"><dl><dd><h3><a href="/104/104318/">失忆后死对头成了我男朋友？</a></h3></dd></dl></div>"#, "失忆后死对头成了我男朋友？")
+            ("preset-kushuge", #"<div class="col-md-6"><dl><dd><h3><a href="/104/104318/">失忆后死对头成了我男朋友？</a></h3></dd></dl></div>"#, "失忆后死对头成了我男朋友？"),
+            ("preset-douyinxs", #"<span class="s2"><a href="/bqg/1388400/">蛇影奇缘</a></span>"#, "蛇影奇缘"),
+            ("preset-xiaoshuo5", #"<dl><dd><h3><a href="/135_135214/">武炼成仙</a></h3></dd></dl>"#, "武炼成仙"),
+            ("preset-dtxsw", #"<dl><dd><h3><a href="/135/135206/">从车迟国开始，布局西游</a></h3></dd></dl>"#, "从车迟国开始，布局西游"),
+            ("preset-aishuw", #"<dl><dd><h3><a href="/135/135145/">情道无法增长的剑道天才</a></h3></dd></dl>"#, "情道无法增长的剑道天才"),
+            ("preset-zhuishu", #"<dl><dd><h3><a href="/id135281/">从铬龙开始</a></h3></dd></dl>"#, "从铬龙开始"),
+            ("preset-bqg9", #"<span class="s2"><a href="/147_147321/">万相之王</a></span>"#, "万相之王"),
+            ("preset-biquge555", #"<span class="s2"><a href="/book/68957/">修仙异能</a></span>"#, "修仙异能"),
+            ("preset-shoujix", #"<span class="s2"><a href="/shoujixs_231178/">天命契人</a></span>"#, "天命契人"),
+            ("preset-sto66", #"<div class="bookbox"><h2 class="bookname"><a href="/book/4F81y3Brx2oXbEqcmo7B02.html">斗破苍穹</a></h2></div>"#, "斗破苍穹"),
+            ("preset-wtzw", #"<ul class="w_picTxt_lr"><li><span class="sTit"><a href="/book/224292.html">我的少年班</a></span></li></ul>"#, "我的少年班"),
+            ("preset-iqiyi", #"<li class="stacksBook"><h3 class="stacksBook-tit"><a href="//wenxue.iqiyi.com/book/detail-18l2h0mqkl.html">别人家的小哥哥</a></h3></li>"#, "别人家的小哥哥"),
+            ("preset-diancang", #"<table class="table-striped"><tbody><tr><td><a href="https://www.diancang.xyz/waiguomingzhu/22301/">血</a></td></tr></tbody></table>"#, "血")
         ]
         for (id, html, title) in maintained {
             guard let site = sites.first(where: { $0.id == id }) else {
@@ -3515,6 +3527,45 @@ enum LogicChecks {
             }
             if result.nextChapter.contains("第一章") {
                 errors.append("单独抓取下一章被分页逻辑污染: \(result.nextChapter)")
+            }
+        }
+
+        // 5b. 同章下一页若标成「下一章」，只要地址仍是本章分页就继续拼接，真正的下一章不能拼进来
+        let labeledNextOutcome = finishAsync { () -> String in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [CatalogURLStub.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            let source = UniversalBookSource(
+                kind: .legado,
+                name: "下一章分页源",
+                sourceURL: "https://labelpage.test",
+                tocRule: SourceTocRule(
+                    listSelector: "//div[@class='chapters']/a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                contentRule: SourceContentRule(contentSelector: "//div[@id='content']/text()")
+            )
+            let catalog = RuleBasedBookCatalog(recordID: "label-page-test", source: source, session: session)
+            CatalogURLStub.setRoutes([
+                "/book/7": (200, Data("<html><body><h1>标页书</h1><div class=\"chapters\"><a href=\"/book/7/c1.html\">第1章 起</a><a href=\"/book/7/c2.html\">第2章 承</a></div></body></html>".utf8)),
+                "/book/7/c1.html": (200, Data("<div id=\"content\">本章第一页。</div><a href=\"/book/7/c1_2.html\">下一章</a>".utf8)),
+                "/book/7/c1_2.html": (200, Data("<div id=\"content\">本章第二页。</div><a href=\"/book/7/c2.html\">下一章</a>".utf8)),
+                "/book/7/c2.html": (200, Data("<div id=\"content\">第二章不应拼进第一章。</div>".utf8))
+            ])
+            defer { CatalogURLStub.setRoutes([:]) }
+            return try await catalog.fetchOpening(bookID: "/book/7").openingBody
+        }
+        switch labeledNextOutcome {
+        case .failure(let error):
+            errors.append("标成下一章的同章分页拼接失败 \(error)")
+        case .success(let body):
+            if !body.contains("本章第一页。") || !body.contains("本章第二页。") {
+                errors.append("标成下一章的同章分页没有拼上: \(body)")
+            }
+            if body.contains("第二章不应拼进第一章") {
+                errors.append("真正的下一章被拼进了本章: \(body)")
             }
         }
 

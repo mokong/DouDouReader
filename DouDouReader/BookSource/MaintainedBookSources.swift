@@ -338,9 +338,399 @@ extension PresetBookSources {
                     detailURLSelector: "h3 a@href",
                     coverSelector: "img@src"
                 )
-            )
+            ),
+            makePreset(
+                id: "preset-douyinxs",
+                name: "抖音小说",
+                kind: .legado,
+                summary: "抖音小说分类页能列出书，搜索也能返回书名。书籍页目录从最新章排起，正文在章节区。",
+                sourceURL: "https://www.douyinxs.com",
+                weight: 7640,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.douyinxs.com/search/,{\"method\":\"POST\",\"body\":\"searchkey={{key}}&Submit=\"}",
+                    httpMethod: "POST",
+                    postBody: "searchkey={{key}}&Submit=",
+                    listSelector: ".novelslist2 li",
+                    nameSelector: ".s2 a@text",
+                    detailURLSelector: ".s2 a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: "#list dd a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    startAtFirstChapter: true
+                ),
+                content: SourceContentRule(contentSelector: "#content@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.douyinxs.com", [
+                        ("玄奇", "/fenlei/1/1/"),
+                        ("高武", "/fenlei/2/1/"),
+                        ("修仙", "/fenlei/3/1/"),
+                        ("都市", "/fenlei/4/1/"),
+                        ("历史", "/fenlei/6/1/")
+                    ]),
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-xiaoshuo5",
+                name: "小说屋",
+                kind: .legado,
+                summary: "小说屋分类页和搜索都能列出书。书籍页目录从第1章开始，正文在章节区。",
+                sourceURL: "https://www.xiaoshuo5.com",
+                weight: 7600,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.xiaoshuo5.com/search.php?q={{key}}&p={{page}}",
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: ".book_list2 a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    nextTocURLSelector: nextIndexPage
+                ),
+                content: SourceContentRule(contentSelector: "article@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.xiaoshuo5.com", [
+                        ("玄幻", "/list1/1.html"),
+                        ("武侠", "/list2/1.html"),
+                        ("都市", "/list3/1.html"),
+                        ("历史", "/list4/1.html")
+                    ]),
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-dtxsw",
+                name: "大唐小说",
+                kind: .legado,
+                summary: "大唐小说分类页和搜索都能列出书。目录分页会继续拼接，正文在章节区。",
+                sourceURL: "https://www.dtxsw.com",
+                weight: 7560,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.dtxsw.com/search.php?q={{key}}&p={{page}}",
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: ".book_list2 a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    nextTocURLSelector: nextIndexPage
+                ),
+                content: SourceContentRule(contentSelector: "article@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.dtxsw.com", [
+                        ("玄幻", "/list1/1.html"),
+                        ("武侠", "/list2/1.html"),
+                        ("都市", "/list3/1.html"),
+                        ("历史", "/list4/1.html")
+                    ]),
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-aishuw",
+                name: "爱书网",
+                kind: .legado,
+                summary: "爱书网分类页和搜索都能列出书。书籍页目录从第1章开始，正文在章节区。",
+                sourceURL: "https://www.aishuw.com",
+                weight: 7520,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.aishuw.com/search.php?q={{key}}",
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: ".book_list2 a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    nextTocURLSelector: nextIndexPage
+                ),
+                content: SourceContentRule(contentSelector: "article@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.aishuw.com", [
+                        ("玄幻", "/list1/"),
+                        ("武侠", "/list2/"),
+                        ("都市", "/list3/"),
+                        ("历史", "/list4/")
+                    ]),
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-zhuishu",
+                name: "追书网",
+                kind: .legado,
+                summary: "追书网分类页和搜索都能列出书。目录分页会继续拼接，正文在章节区。",
+                sourceURL: "https://www.zhuishu.com",
+                weight: 7480,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.zhuishu.com/search.php?q={{key}}&p={{page}}",
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: ".book_list2 a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    nextTocURLSelector: nextIndexPage
+                ),
+                content: SourceContentRule(contentSelector: "article@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.zhuishu.com", [
+                        ("玄幻", "/list1/1.html"),
+                        ("武侠", "/list2/1.html"),
+                        ("都市", "/list3/1.html"),
+                        ("历史", "/list4/1.html")
+                    ]),
+                    listSelector: "dl",
+                    nameSelector: "h3 a@text",
+                    detailURLSelector: "h3 a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-bqg9",
+                name: "笔趣阁5200（bqg9）",
+                kind: .legado,
+                summary: "笔趣阁5200 现在在 bqg9.xyz。分类页和搜索都能列出书，书籍页能看到完整目录。",
+                sourceURL: "https://www.bqg9.xyz",
+                weight: 7440,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.bqg9.xyz/modules/article/search.php?searchkey={{key}}",
+                    listSelector: "table tr",
+                    nameSelector: "td.odd a@text",
+                    detailURLSelector: "td.odd a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: "#list dd a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    startAtFirstChapter: true
+                ),
+                content: SourceContentRule(contentSelector: "#content@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.bqg9.xyz", [
+                        ("玄幻", "/xuanhuanxiaoshuo/"),
+                        ("修真", "/xiuzhenxiaoshuo/"),
+                        ("都市", "/dushixiaoshuo/"),
+                        ("穿越", "/chuanyuexiaoshuo/")
+                    ]),
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-biquge555",
+                name: "笔趣阁555",
+                kind: .legado,
+                summary: "笔趣阁555 分类页和搜索都能列出书。书籍页目录从第1章开始，正文在章节区。",
+                sourceURL: "https://www.biquge555.net",
+                weight: 7400,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.biquge555.net/search/?searchkey={{key}}",
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: "#list a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                content: SourceContentRule(contentSelector: "#content@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.biquge555.net", [
+                        ("玄幻", "/xiaoshuo/xuanhuan_1/"),
+                        ("武侠", "/xiaoshuo/wuxia_1/"),
+                        ("言情", "/xiaoshuo/yanqing_1/"),
+                        ("穿越", "/xiaoshuo/chuanyue_1/")
+                    ]),
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-shoujix",
+                name: "手机小说",
+                kind: .legado,
+                summary: "手机小说分类页能列出书。书籍页目录从最新章排起，正文在章节区。搜索词需要至少 10 个字。",
+                sourceURL: "https://www.shoujix.com",
+                weight: 7360,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.shoujix.com/search/,{\"method\":\"POST\",\"body\":\"searchkey={{key}}\",\"charset\":\"gbk\"}",
+                    httpMethod: "POST",
+                    postBody: "searchkey={{key}}",
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: "#list dd a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    startAtFirstChapter: true
+                ),
+                content: SourceContentRule(contentSelector: "#content@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: channels("https://www.shoujix.com", [
+                        ("玄幻", "/xhqh/"),
+                        ("武侠", "/wx/"),
+                        ("仙侠", "/xx/"),
+                        ("都市", "/ds/"),
+                        ("历史", "/ls/")
+                    ]),
+                    listSelector: "span.s2",
+                    nameSelector: "a@text",
+                    detailURLSelector: "a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-sto66",
+                name: "思兔阅读",
+                kind: .legado,
+                summary: "思兔阅读书库和搜索都能列出书。详情页会打开完整目录，目录分页会继续拼接。",
+                sourceURL: "https://www.sto66.com",
+                weight: 7320,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.sto66.com/search/{{key}}.html",
+                    listSelector: ".bookbox",
+                    nameSelector: ".bookname a@text",
+                    authorSelector: ".author@text##作者：##",
+                    detailURLSelector: ".bookname a@href"
+                ),
+                toc: SourceTocRule(
+                    tocURLSelector: "//a[text()='查看全部章节 >>']/@href",
+                    listSelector: "#allchapter dd a",
+                    nameSelector: "text",
+                    urlSelector: "href",
+                    nextTocURLSelector: "//a[@id='linkNext']/@href"
+                ),
+                content: SourceContentRule(contentSelector: "#content@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: "书库::https://www.sto66.com/library.html\n排行::https://www.sto66.com/ranking.html\n全本::https://www.sto66.com/full.html",
+                    listSelector: ".bookbox",
+                    nameSelector: ".bookname a@text",
+                    authorSelector: ".author@text##作者：##",
+                    detailURLSelector: ".bookname a@href"
+                )
+            ),
+            makePreset(
+                id: "preset-wtzw",
+                name: "梧桐中文",
+                kind: .legado,
+                summary: "梧桐中文书库和搜索都能列出书。书籍页目录能进到章节，正文在阅读区。",
+                sourceURL: "https://www.wtzw.com",
+                weight: 7280,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.wtzw.com/search-{{key}}.html?p={{page}}",
+                    listSelector: ".w_picTxt_lr li",
+                    nameSelector: ".sTit a@text",
+                    detailURLSelector: ".sTit a@href",
+                    coverSelector: "img@src"
+                ),
+                toc: SourceTocRule(
+                    listSelector: ".w_ulTxt li a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                content: SourceContentRule(contentSelector: "#read_page@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: "都市::https://www.wtzw.com/shuku.html?category=3&p={{page}}\n历史::https://www.wtzw.com/shuku.html?category=6&p={{page}}",
+                    listSelector: ".w_picTxt_lr li",
+                    nameSelector: ".sTit a@text",
+                    detailURLSelector: ".sTit a@href",
+                    coverSelector: "img@src"
+                )
+            ),
+            makePreset(
+                id: "preset-iqiyi",
+                name: "爱奇艺小说",
+                kind: .legado,
+                summary: "爱奇艺小说书库和搜索都能列出书。详情页会打开全部章节，正文在阅读区。",
+                sourceURL: "https://wenxue.iqiyi.com",
+                weight: 7240,
+                search: SourceSearchRule(
+                    urlTemplate: "https://wenxue.iqiyi.com/book/search-{{key}}-1.html",
+                    listSelector: ".stacksBook",
+                    nameSelector: ".stacksBook-tit a@text",
+                    detailURLSelector: ".stacksBook-tit a@href",
+                    coverSelector: "img@src"
+                ),
+                toc: SourceTocRule(
+                    tocURLSelector: "//a[contains(@href,'/book/catalog-')]/@href",
+                    listSelector: ".catalog-chapter a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                content: SourceContentRule(contentSelector: ".reader-article@text"),
+                explore: SourceExploreRule(
+                    urlTemplate: "书库::https://wenxue.iqiyi.com/book/lib-18l2g48o37_0_0-51-0-1.html",
+                    listSelector: ".stacksBook",
+                    nameSelector: ".stacksBook-tit a@text",
+                    detailURLSelector: ".stacksBook-tit a@href",
+                    coverSelector: "img@src"
+                )
+            ),
+            makePreset(
+                id: "preset-diancang",
+                name: "中华典藏",
+                kind: .legado,
+                summary: "中华典藏分类页和搜索都能列出书。书籍页能打开章节目录，正文在章节区。",
+                sourceURL: "https://www.diancang.xyz",
+                weight: 7200,
+                search: SourceSearchRule(
+                    urlTemplate: "https://www.diancang.xyz/e/search/index.php,{\"method\":\"POST\",\"body\":\"tbname=bookname&show=title&tempid=1&keyboard={{key}}\"}",
+                    httpMethod: "POST",
+                    postBody: "tbname=bookname&show=title&tempid=1&keyboard={{key}}",
+                    listSelector: "table.table-striped tbody tr",
+                    nameSelector: "td a@text",
+                    detailURLSelector: "td a@href"
+                ),
+                toc: SourceTocRule(
+                    listSelector: "li.vv-book a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                content: SourceContentRule(
+                    contentSelector: "#content@text",
+                    replaceRules: ["##0 1 2 3##", "##4 5 6##", "##(?m)^0$##"]
+                ),
+                explore: SourceExploreRule(
+                    urlTemplate: "外国名著::https://www.diancang.xyz/waiguomingzhu/\n诗词戏曲::https://www.diancang.xyz/shicixiqu/",
+                    listSelector: "table.table-striped tbody tr",
+                    nameSelector: "td a@text",
+                    detailURLSelector: "td a@href"
+                )
+            ),
         ]
     }
+
+    /// 目录页只给出页码时，取当前页后面那一页。
+    private static let nextIndexPage = """
+    @js:
+    var html = String(result);
+    var cur = 1;
+    var active = html.match(/page-item\\s+active[\\s\\S]{0,180}?index_(\\d+)\\.html/);
+    if (active) cur = parseInt(active[1], 10);
+    var hit = html.match(new RegExp('href="([^"]*index_' + (cur + 1) + '\\\\.html)"'));
+    return hit ? hit[1] : '';
+    """
 
     private static func itemListPreset(
         id: String,

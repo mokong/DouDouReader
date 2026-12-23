@@ -447,8 +447,10 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         for link in HTMLMiniParser.queryNodes(root: root, rule: "//a") {
             let label = link.allText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !label.isEmpty, label.count <= 20 else { continue }
-            guard label.contains("下一页") || label.contains("下一节") || label.contains("本章未完") else { continue }
-            guard !label.contains("下一章"), !label.contains("下一篇") else { continue }
+            let pageHint = label.contains("下一页") || label.contains("下一节") || label.contains("本章未完")
+            // 有的站点把同章下一页也标成「下一章」，只有地址仍是本章分页时才跟进去。
+            let sameChapterHint = label.contains("下一章") || label.contains("下一篇")
+            guard pageHint || sameChapterHint else { continue }
             guard let href = link.get(attr: "href"),
                   let candidate = resolveURL(href, relativeTo: currentPageURL.absoluteString),
                   isSameChapterPage(candidate, firstPage: firstPageURL) else { continue }
@@ -664,8 +666,9 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     private func applyBrowserHeaders(to request: inout URLRequest, baseURL: URL) {
         let host = baseURL.host?.lowercased() ?? ""
         let userAgent: String
-        if host == "zongheng.com" || host.hasSuffix(".zongheng.com") {
-            // 手机版 m.zongheng.com 直接 500。桌面首页才把书单渲染进 HTML。
+        if host == "zongheng.com" || host.hasSuffix(".zongheng.com")
+            || host == "wenxue.iqiyi.com" || host == "wenxue.m.iqiyi.com" {
+            // 纵横手机站直接 500。爱奇艺文学手机详情和阅读页只返回脚本壳，目录和正文在桌面 HTML 里。
             userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
         } else {
             userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
