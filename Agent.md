@@ -30,6 +30,7 @@
 | [`DouDouReader/BookSource/BookSourceParser.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/BookSourceParser.swift) | 书源解析器：将阅读 3.0 (`ruleSearch`/`ruleBookInfo`/`ruleToc`/`ruleContent`/`ruleExplore`) 与香色闺阁 (`searchBook`/`findBook`/`bookDetail`/`chapterList`/`chapterContent`) 映射为 `UniversalBookSource`。 |
 | [`DouDouReader/BookSource/RuleBasedBookCatalog.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/RuleBasedBookCatalog.swift) | 规则书源执行器：负责构建请求、GBK/UTF-8 解码、HTML/JSON 提取、详情与目录解析、分页章节下载与正文清洗。 |
 | [`DouDouReader/BookSource/HTMLMiniParser.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/HTMLMiniParser.swift) | 轻量 HTML DOM 解析与 XPath / CSS / `@css:` / `@js:` / `\|\|` / `&&` / `##regex##replacement` 规则求值引擎。 |
+| [`DouDouReader/BookSource/XiangSeRequest.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/XiangSeRequest.swift) | 香色 `requestInfo` 求值：URL 模板、`@js:` 与 `{url, POST, httpParams, httpHeaders}`，并替换 `%@keyWord` / `%@filter` / `%@result` / `%@offset`。 |
 | [`DouDouReader/BookSource/SourceBrowser.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/SourceBrowser.swift) | 发现页、站点切换弹窗、书源管理中心。 |
 | [`DouDouReader/BookSource/BookSearchView.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/BookSource/BookSearchView.swift) | 多书源并发聚合搜索视图。 |
 | [`DouDouReader/Diagnostics/LogicChecks.swift`](file:///Users/drama/Desktop/WorkSpace/trae_projects/DouDouReader/DouDouReader/Diagnostics/LogicChecks.swift) | 离线自动化自检与回归测试套件（通过 `-selfTest` 触发）。 |
@@ -121,3 +122,4 @@
 - [x] **任务 2**：分页章节正文自动拼接（`nextContentURLSelector` + 启发式同章分页识别 + 防死循环 + 宽容失败语义 + 行首行尾锚定的分页提示词清洗）
 - [x] **任务 3**：实现分类/连载状态复合文本清洗与卡片展示优化
 - [x] **任务 4**：在 `LogicChecks.swift` 补充多页章节拼接与死循环防护自检，并通过 `-selfTest`
+- [x] **香色运行时**：解析 `bookWorld` / `httpHeaders`，执行 JS/POST `requestInfo`，保留 `chapterList`/`chapterContent` 的 `%@result` 模板；发现页默认避开失效明文站点，书架与发现页可直接打开书源管理

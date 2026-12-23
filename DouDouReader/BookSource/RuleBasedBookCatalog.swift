@@ -30,7 +30,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
 
-        let (request, detectedCharset) = try buildSearchRequest(needle: needle)
+        let (request, detectedCharset) = try buildSearchRequest(needle: needle, page: 1)
 
         let (data, response) = try await loadData(request: request)
         let htmlOrJSON = decode(data, response: response, preferredCharset: detectedCharset)
@@ -51,15 +51,23 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
     /// 按当前频道和筛选抓取发现页。切换书源后必须走这本书源自己的发现地址。
     func explore(channelURL: String, selections: [String: String], page: Int) async throws -> [CatalogBook] {
-        let substituted = ExploreURLParser.resolve(template: channelURL, selections: selections, page: page)
-        guard let url = resolveURL(substituted, relativeTo: source.sourceURL) else {
-            throw SourceError.badURL
-        }
+        try await explore(
+            channel: ExploreChannel(id: "explore", title: "全部", urlTemplate: channelURL, filters: []),
+            selections: selections,
+            page: page
+        )
+    }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.httpMethod = "GET"
-        applyBrowserHeaders(to: &request, baseURL: url)
+    func explore(channel: ExploreChannel, selections: [String: String], page: Int) async throws -> [CatalogBook] {
+        var merged = selections
+        if merged["filter"] == nil {
+            merged["filter"] = selections.values.first ?? ""
+        }
+        let request = try buildResolvedRequest(
+            channel.urlTemplate,
+            params: requestParams(page: page, filters: merged)
+        )
+        guard let url = request.url else { throw SourceError.badURL }
 
         let (data, response) = try await loadData(request: request)
         let prefersGBK = source.rawJSON.lowercased().contains("gbk")
@@ -68,7 +76,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         if let jsonBooks = tryParseJSONSearchResults(text) {
             return jsonBooks
         }
-        return parseHTMLBooks(text, baseURL: url, selectors: exploreFieldSelectors())
+        return parseHTMLBooks(text, baseURL: url, selectors: exploreFieldSelectors(channel: channel))
     }
 
     // MARK: - 获取正文
@@ -157,12 +165,8 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     }
 
     private func prepare(bookID: String) async throws -> PreparedBook {
-        let bookURL = try detailURL(bookID: bookID)
-
-        var detailRequest = URLRequest(url: bookURL)
-        detailRequest.timeoutInterval = 20
-        applyBrowserHeaders(to: &detailRequest, baseURL: bookURL)
-
+        let detailRequest = try makeDetailRequest(bookID: bookID)
+        guard let bookURL = detailRequest.url else { throw SourceError.badURL }
         let (detailData, detailResponse) = try await loadData(request: detailRequest)
         let detailHtml = decode(detailData, response: detailResponse)
         let detailRoot = HTMLMiniParser.parse(detailHtml)
@@ -186,16 +190,22 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         return PreparedBook(title: title, author: author, coverURL: coverURL, chapters: chapters)
     }
 
-    /// 搜索结果只给出纯书号时，用香色 bookDetail.requestInfo 模板拼装详情页地址；其余情况维持直接解析。
+    /// 搜索结果只给出纯书号时，用香色 bookDetail.requestInfo 拼装详情页地址；JS 模板对任意 bookID 都执行。
     private func detailURL(bookID: String) throws -> URL {
         let trimmed = bookID.trimmingCharacters(in: .whitespacesAndNewlines)
         let template = source.tocRule.detailRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 含 :// / 路径分隔 / query 的 bookID 本身就是可用地址，只有纯 ID 才需要模板拼装。
-        if !template.isEmpty, !trimmed.isEmpty,
-           !trimmed.contains("://"), !trimmed.contains("/"), !trimmed.contains("?") {
-            for token in ["%@result", "{{key}}", "%@"] where template.contains(token) {
-                if let url = resolveURL(template.replacingOccurrences(of: token, with: trimmed), relativeTo: source.sourceURL) {
-                    return url
+        let looksLikeAddress = trimmed.contains("://") || trimmed.contains("/") || trimmed.contains("?")
+        let scripted = template.hasPrefix("@js:") || template.hasPrefix("{") || template.contains("@js:")
+        if !template.isEmpty, !trimmed.isEmpty, scripted || !looksLikeAddress {
+            if let resolved = XiangSeRequest.resolve(template, params: requestParams(result: trimmed)),
+               let url = resolveURL(resolved.url, relativeTo: source.sourceURL) {
+                return url
+            }
+            if !looksLikeAddress {
+                for token in ["%@result", "{{key}}", "%@"] where template.contains(token) {
+                    if let url = resolveURL(template.replacingOccurrences(of: token, with: trimmed), relativeTo: source.sourceURL) {
+                        return url
+                    }
                 }
             }
         }
@@ -237,8 +247,16 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     }
 
     private func downloadChapter(_ url: URL, title: String = "") async throws -> String {
-        var currentURL = url
-        var visited: Set<String> = [url.absoluteString]
+        let contentTemplate = source.contentRule.contentRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstRequest: URLRequest
+        if !contentTemplate.isEmpty {
+            firstRequest = try buildResolvedRequest(contentTemplate, params: requestParams(result: url.absoluteString))
+        } else {
+            firstRequest = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString))
+        }
+        guard let firstURL = firstRequest.url else { throw SourceError.badURL }
+        var currentURL = firstURL
+        var visited: Set<String> = [firstURL.absoluteString]
         var pages: [String] = []
         var fetched = 0
         let maxPages = 10
@@ -246,7 +264,11 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         while true {
             let page: ChapterPage
             do {
-                page = try await fetchChapterPage(url: currentURL)
+                if fetched == 0 {
+                    page = try await fetchChapterPage(request: firstRequest)
+                } else {
+                    page = try await fetchChapterPage(url: currentURL)
+                }
             } catch {
                 // 中间页失败时保留已抓到的页；首页失败仍按原语义抛出。
                 if fetched == 0 { throw error }
@@ -265,7 +287,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
             guard fetched < maxPages,
                   let root = page.root,
-                  let next = extractNextContentPageURL(from: root, currentPageURL: currentURL, firstPageURL: url),
+                  let next = extractNextContentPageURL(from: root, currentPageURL: currentURL, firstPageURL: firstURL),
                   !visited.contains(next.absoluteString) else { break }
             visited.insert(next.absoluteString)
             currentURL = next
@@ -283,9 +305,11 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     }
 
     private func fetchChapterPage(url: URL) async throws -> ChapterPage {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        applyBrowserHeaders(to: &request, baseURL: url)
+        let request = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString))
+        return try await fetchChapterPage(request: request)
+    }
+
+    private func fetchChapterPage(request: URLRequest) async throws -> ChapterPage {
         let data = try await loadData(request: request)
         let raw = decode(data.0, response: data.1)
         if let json = Self.jsonObject(from: raw) {
@@ -444,10 +468,37 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
     // MARK: - 构建搜索请求
 
-    private func buildSearchRequest(needle: String) throws -> (request: URLRequest, charset: String) {
+    private func buildSearchRequest(needle: String, page: Int) throws -> (request: URLRequest, charset: String) {
         var rawTemplate = source.searchRule.urlTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
         if rawTemplate.isEmpty {
             rawTemplate = source.sourceURL + "/search?q={{key}}"
+        }
+
+        if usesXiangSeRequest(rawTemplate) {
+            let gbk = rawTemplate.lowercased().contains("gbk")
+                || rawTemplate.contains("modules/article/")
+                || source.rawJSON.lowercased().contains("\"charset\":\"gbk\"")
+                || source.rawJSON.lowercased().contains("\"charset\": \"gbk\"")
+            var params = requestParams(page: page, keyWord: needle)
+            params.gbk = gbk
+            guard let resolved = XiangSeRequest.resolve(rawTemplate, params: params),
+                  let url = resolveURL(resolved.url, relativeTo: source.sourceURL) else {
+                throw SourceError.badURL
+            }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 20
+            request.httpMethod = resolved.method
+            applyBrowserHeaders(to: &request, baseURL: url)
+            for (key, value) in resolved.headers {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            if resolved.method == "POST", let body = resolved.body {
+                request.httpBody = body.data(using: .utf8)
+                if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                    request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                }
+            }
+            return (request, gbk ? "gbk" : "utf-8")
         }
 
         var baseTemplate = rawTemplate
@@ -560,6 +611,80 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             let scheme = baseURL.scheme ?? "https"
             request.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
         }
+        for (key, value) in source.httpHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+    }
+
+    private func usesXiangSeRequest(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return source.kind == .xiangse
+            || text.hasPrefix("@js:")
+            || text.hasPrefix("{")
+    }
+
+    private func requestParams(
+        page: Int = 1,
+        keyWord: String = "",
+        result: String = "",
+        filters: [String: String] = [:]
+    ) -> XiangSeRequestParams {
+        var params = XiangSeRequestParams()
+        params.keyWord = keyWord
+        params.pageIndex = max(page, 1)
+        params.filters = filters
+        params.filter = filters["filter"] ?? filters.values.first ?? ""
+        params.result = result
+        params.pageSize = source.exploreRule.pageSize > 0 ? source.exploreRule.pageSize : 20
+        params.sourceURL = source.sourceURL
+        params.headers = source.httpHeaders
+        params.gbk = source.rawJSON.lowercased().contains("gbk")
+        return params
+    }
+
+    private func makeDetailRequest(bookID: String) throws -> URLRequest {
+        let trimmed = bookID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let template = source.tocRule.detailRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let looksLikeAddress = trimmed.contains("://") || trimmed.contains("/") || trimmed.contains("?")
+        let scripted = template.hasPrefix("@js:") || template.hasPrefix("{") || template.contains("@js:")
+        if !template.isEmpty, !trimmed.isEmpty, scripted || !looksLikeAddress {
+            return try buildResolvedRequest(template, params: requestParams(result: trimmed))
+        }
+        let url = try detailURL(bookID: trimmed)
+        return try buildResolvedRequest(url.absoluteString, params: requestParams(result: trimmed))
+    }
+
+    private func buildResolvedRequest(_ raw: String, params: XiangSeRequestParams) throws -> URLRequest {
+        let template = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved: XiangSeResolvedRequest
+        if usesXiangSeRequest(template), let evaluated = XiangSeRequest.resolve(template, params: params) {
+            resolved = evaluated
+        } else {
+            let substituted = ExploreURLParser.resolve(
+                template: template,
+                selections: params.filters,
+                page: params.pageIndex,
+                pageSize: params.pageSize
+            )
+            resolved = XiangSeResolvedRequest(url: substituted, headers: params.headers)
+        }
+        guard let url = resolveURL(resolved.url, relativeTo: source.sourceURL) else {
+            throw SourceError.badURL
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.httpMethod = resolved.method
+        applyBrowserHeaders(to: &request, baseURL: url)
+        for (key, value) in resolved.headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        if resolved.method == "POST" {
+            request.httpBody = (resolved.body ?? "").data(using: .utf8)
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            }
+        }
+        return request
     }
 
     private func loadData(request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -718,6 +843,25 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
     private func loadChapterList(bookURL: URL, detailRoot: HTMLNode) async throws -> [(title: String, url: URL)] {
         let listRule = source.tocRule.listSelector.isEmpty ? "//div[@class='chapters']//a" : source.tocRule.listSelector
+        let tocTemplate = source.tocRule.tocRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tocTemplate.isEmpty {
+            do {
+                let request = try buildResolvedRequest(tocTemplate, params: requestParams(result: bookURL.absoluteString))
+                let tocURL = request.url ?? bookURL
+                let (data, response) = try await loadData(request: request)
+                let text = decode(data, response: response)
+                if source.tocRule.listSelector.hasPrefix("$"), let json = Self.jsonObject(from: text) {
+                    let chapters = loadChapterList(bookURL: tocURL, json: json)
+                    if !chapters.isEmpty { return chapters }
+                }
+                let root = HTMLMiniParser.parse(text)
+                let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
+                let entries = chapterEntries(from: nodes, pageURL: tocURL)
+                if !entries.isEmpty { return entries }
+            } catch {
+                // 目录专用请求失败时，继续走详情页和候选目录地址。
+            }
+        }
         var transport: Error?
         for candidate in catalogCandidates(bookURL: bookURL, detailRoot: detailRoot) {
             let root: HTMLNode
@@ -1003,20 +1147,21 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         )
     }
 
-    private func exploreFieldSelectors() -> FieldSelectors {
-        func pick(_ explore: String, _ search: String) -> String {
-            explore.isEmpty ? search : explore
+    private func exploreFieldSelectors(channel: ExploreChannel? = nil) -> FieldSelectors {
+        func pick(_ channelValue: String, _ explore: String, _ search: String) -> String {
+            if !channelValue.isEmpty { return channelValue }
+            return explore.isEmpty ? search : explore
         }
         return FieldSelectors(
-            list: pick(source.exploreRule.listSelector, source.searchRule.listSelector),
-            name: pick(source.exploreRule.nameSelector, source.searchRule.nameSelector),
-            author: pick(source.exploreRule.authorSelector, source.searchRule.authorSelector),
-            detail: pick(source.exploreRule.detailURLSelector, source.searchRule.detailURLSelector),
-            summary: pick(source.exploreRule.summarySelector, source.searchRule.summarySelector),
-            cover: pick(source.exploreRule.coverSelector, source.searchRule.coverSelector),
+            list: pick(channel?.listSelector ?? "", source.exploreRule.listSelector, source.searchRule.listSelector),
+            name: pick(channel?.nameSelector ?? "", source.exploreRule.nameSelector, source.searchRule.nameSelector),
+            author: pick(channel?.authorSelector ?? "", source.exploreRule.authorSelector, source.searchRule.authorSelector),
+            detail: pick(channel?.detailURLSelector ?? "", source.exploreRule.detailURLSelector, source.searchRule.detailURLSelector),
+            summary: pick(channel?.summarySelector ?? "", source.exploreRule.summarySelector, source.searchRule.summarySelector),
+            cover: pick(channel?.coverSelector ?? "", source.exploreRule.coverSelector, source.searchRule.coverSelector),
             lastChapter: source.searchRule.lastChapterSelector,
-            category: pick(source.exploreRule.categorySelector, source.searchRule.categorySelector),
-            status: pick(source.exploreRule.statusSelector, source.searchRule.statusSelector)
+            category: pick(channel?.categorySelector ?? "", source.exploreRule.categorySelector, source.searchRule.categorySelector),
+            status: pick(channel?.statusSelector ?? "", source.exploreRule.statusSelector, source.searchRule.statusSelector)
         )
     }
 

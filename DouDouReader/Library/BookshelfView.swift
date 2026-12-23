@@ -164,6 +164,7 @@ struct BookshelfView: View {
     @AppStorage("shelf.layout") private var layoutRaw = "grid"
     @State private var importingText = false
     @State private var importingFont = false
+    @State private var showSourceManager = false
     @State private var notice: String?
     @State private var pendingDelete: BookRecord?
     @State private var didOpenSample = false
@@ -267,6 +268,11 @@ struct BookshelfView: View {
         }
         .sheet(isPresented: $showCacheManage) {
             CacheManageSheet()
+        }
+        .sheet(isPresented: $showSourceManager) {
+            NavigationStack {
+                SourceManagerView()
+            }
         }
         .task {
             if ProcessInfo.processInfo.arguments.contains("-openSearch") {
@@ -444,6 +450,7 @@ struct BookshelfView: View {
     private var shelfMenu: some View {
         Menu {
             Button { importingFont = true } label: { Label("导入字体", systemImage: "textformat") }
+            Button { showSourceManager = true } label: { Label("书源管理", systemImage: "books.vertical") }
             Divider()
             Picker("排序", selection: $sortRaw) {
                 ForEach(ShelfSort.allCases) { item in

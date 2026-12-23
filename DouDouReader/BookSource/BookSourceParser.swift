@@ -311,12 +311,13 @@ enum BookSourceParser {
             weight = weightInt
         }
 
+        let httpHeaders = stringHeaders(dict["httpHeaders"])
+
         // 搜索规则 searchBook
         var searchRule = SourceSearchRule()
         if let searchAction = dict["searchBook"] as? [String: Any] {
-            if let reqInfo = searchAction["requestInfo"] as? String {
-                searchRule.urlTemplate = normalizeXiangSeURL(reqInfo, baseURL: sourceUrl)
-            }
+            searchRule.urlTemplate = xiangseRequestInfo(searchAction["requestInfo"], baseURL: sourceUrl)
+            searchRule.headers = httpHeaders
             searchRule.listSelector = searchAction["list"] as? String ?? ""
             searchRule.nameSelector = (searchAction["bookName"] as? String) ?? (searchAction["title"] as? String) ?? ""
             searchRule.authorSelector = searchAction["author"] as? String ?? ""
@@ -341,25 +342,20 @@ enum BookSourceParser {
             tocRule.infoAuthorSelector = (detailAction["author"] as? String) ?? ""
             tocRule.infoCoverSelector = (detailAction["cover"] as? String) ?? (detailAction["coverUrl"] as? String) ?? ""
             tocRule.tocURLSelector = (detailAction["tocUrl"] as? String) ?? (detailAction["chapterUrl"] as? String) ?? ""
-            if let reqInfo = detailAction["requestInfo"] as? String, !reqInfo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                tocRule.detailRequestTemplate = normalizeXiangSeURL(reqInfo, baseURL: sourceUrl)
-            }
+            tocRule.detailRequestTemplate = xiangseRequestInfo(detailAction["requestInfo"], baseURL: sourceUrl)
         }
         if let chapterAction = dict["chapterList"] as? [String: Any] {
             tocRule.listSelector = chapterAction["list"] as? String ?? ""
             tocRule.nameSelector = chapterAction["title"] as? String ?? ""
             tocRule.urlSelector = (chapterAction["url"] as? String) ?? (chapterAction["detailUrl"] as? String) ?? ""
-            if tocRule.tocURLSelector.isEmpty,
-               let reqInfo = chapterAction["requestInfo"] as? String,
-               !reqInfo.contains("%@") && !reqInfo.contains("@js:") {
-                tocRule.tocURLSelector = reqInfo
-            }
+            tocRule.tocRequestTemplate = xiangseRequestInfo(chapterAction["requestInfo"], baseURL: sourceUrl)
         }
 
         // 正文规则 chapterContent
         var contentRule = SourceContentRule()
         if let contentAction = dict["chapterContent"] as? [String: Any] {
             contentRule.contentSelector = contentAction["content"] as? String ?? ""
+            contentRule.contentRequestTemplate = xiangseRequestInfo(contentAction["requestInfo"], baseURL: sourceUrl)
             contentRule.nextContentURLSelector = (contentAction["nextPageUrl"] as? String)
                 ?? (contentAction["nextContentUrl"] as? String)
                 ?? (contentAction["moreKeys"] as? String)
@@ -375,23 +371,14 @@ enum BookSourceParser {
             }
         }
 
-        // 发现规则 findBook：香色闺阁切换站点后用它渲染频道、筛选和书单
-        var exploreRule = SourceExploreRule()
-        if let findAction = dict["findBook"] as? [String: Any] {
-            if let requestInfo = findAction["requestInfo"] as? String {
+        // 发现规则：真实香色源用 bookWorld；旧源或测试样本仍可能只有 findBook。
+        var exploreRule = parseXiangSeExplore(dict["bookWorld"], baseURL: sourceUrl)
+        if exploreRule.channels.isEmpty && exploreRule.urlTemplate.isEmpty,
+           let findAction = dict["findBook"] as? [String: Any] {
+            exploreRule = parseXiangSeExplore(findAction, baseURL: sourceUrl)
+            if exploreRule.urlTemplate.isEmpty, let requestInfo = findAction["requestInfo"] as? String {
                 exploreRule.urlTemplate = normalizeExploreTemplate(requestInfo, baseURL: sourceUrl)
             }
-            exploreRule.listSelector = findAction["list"] as? String ?? ""
-            exploreRule.nameSelector = (findAction["bookName"] as? String) ?? (findAction["title"] as? String) ?? ""
-            exploreRule.authorSelector = findAction["author"] as? String ?? ""
-            exploreRule.detailURLSelector = (findAction["detailUrl"] as? String) ?? (findAction["url"] as? String) ?? ""
-            exploreRule.summarySelector = (findAction["desc"] as? String) ?? (findAction["intro"] as? String) ?? ""
-            exploreRule.coverSelector = (findAction["cover"] as? String) ?? (findAction["coverUrl"] as? String) ?? ""
-            exploreRule.categorySelector = (findAction["cat"] as? String)
-                ?? (findAction["category"] as? String)
-                ?? (findAction["kind"] as? String)
-                ?? ""
-            exploreRule.statusSelector = (findAction["status"] as? String) ?? ""
         }
 
         let rawJSON = (try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]))
@@ -408,8 +395,179 @@ enum BookSourceParser {
             tocRule: tocRule,
             contentRule: contentRule,
             exploreRule: exploreRule,
-            rawJSON: rawJSON
+            rawJSON: rawJSON,
+            httpHeaders: httpHeaders
         )
+    }
+
+    /// 把 requestInfo 收成可执行文本：字符串保留 `@js:` / 占位符，字典收成 JSON。
+    private static func xiangseRequestInfo(_ raw: Any?, baseURL: String) -> String {
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            if trimmed.hasPrefix("@js:") || trimmed.hasPrefix("{") || trimmed.contains("@js:") {
+                return trimmed
+            }
+            if trimmed.contains("\n") || trimmed.contains("::") {
+                return normalizeExploreTemplate(trimmed, baseURL: baseURL)
+            }
+            return normalizeXiangSeURL(trimmed, baseURL: baseURL)
+        }
+        if let dict = raw as? [String: Any],
+           JSONSerialization.isValidJSONObject(dict),
+           let data = try? JSONSerialization.data(withJSONObject: dict),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return ""
+    }
+
+    private static func stringHeaders(_ raw: Any?) -> [String: String] {
+        guard let dict = raw as? [String: Any] else { return [:] }
+        var headers: [String: String] = [:]
+        for (key, value) in dict {
+            if let text = value as? String {
+                headers[key] = text
+            } else if let number = value as? NSNumber {
+                headers[key] = number.stringValue
+            }
+        }
+        return headers
+    }
+
+    /// 解析 `bookWorld` / `findBook`。单动作写成一个频道；分类字典拆成多个频道。
+    private static func parseXiangSeExplore(_ raw: Any?, baseURL: String) -> SourceExploreRule {
+        guard let dict = raw as? [String: Any] else { return SourceExploreRule() }
+        if isExploreAction(dict) {
+            let channel = exploreChannel(title: "全部", action: dict, baseURL: baseURL)
+            var rule = exploreRule(from: channel)
+            rule.channels = channel.filters.isEmpty && channel.title == "全部" ? [] : [channel]
+            if rule.channels.isEmpty {
+                rule.urlTemplate = channel.requestInfo
+            } else {
+                rule.urlTemplate = channel.requestInfo
+            }
+            rule.pageSize = pageSize(in: dict)
+            return rule
+        }
+
+        var channels: [SourceExploreChannel] = []
+        let nested = (dict["categories"] as? [String: Any]) ?? dict
+        for key in nested.keys.sorted() {
+            guard let action = nested[key] as? [String: Any], isExploreAction(action) else { continue }
+            channels.append(exploreChannel(title: key, action: action, baseURL: baseURL))
+        }
+        guard let first = channels.first else { return SourceExploreRule() }
+        var rule = exploreRule(from: first)
+        rule.channels = channels
+        rule.urlTemplate = first.requestInfo
+        rule.pageSize = pageSize(in: dict)
+        return rule
+    }
+
+    private static func isExploreAction(_ dict: [String: Any]) -> Bool {
+        dict["requestInfo"] != nil || dict["list"] != nil || dict["bookName"] != nil || dict["requestFilters"] != nil
+    }
+
+    private static func exploreChannel(title: String, action: [String: Any], baseURL: String) -> SourceExploreChannel {
+        SourceExploreChannel(
+            title: title,
+            requestInfo: xiangseRequestInfo(action["requestInfo"], baseURL: baseURL),
+            listSelector: action["list"] as? String ?? "",
+            nameSelector: (action["bookName"] as? String) ?? (action["title"] as? String) ?? "",
+            authorSelector: action["author"] as? String ?? "",
+            detailURLSelector: (action["detailUrl"] as? String) ?? (action["url"] as? String) ?? "",
+            summarySelector: (action["desc"] as? String) ?? (action["intro"] as? String) ?? "",
+            coverSelector: (action["cover"] as? String) ?? (action["coverUrl"] as? String) ?? "",
+            categorySelector: (action["cat"] as? String) ?? (action["category"] as? String) ?? (action["kind"] as? String) ?? "",
+            statusSelector: action["status"] as? String ?? "",
+            filters: exploreFilters(action)
+        )
+    }
+
+    private static func exploreRule(from channel: SourceExploreChannel) -> SourceExploreRule {
+        SourceExploreRule(
+            urlTemplate: channel.requestInfo,
+            listSelector: channel.listSelector,
+            nameSelector: channel.nameSelector,
+            authorSelector: channel.authorSelector,
+            detailURLSelector: channel.detailURLSelector,
+            summarySelector: channel.summarySelector,
+            coverSelector: channel.coverSelector,
+            categorySelector: channel.categorySelector,
+            statusSelector: channel.statusSelector
+        )
+    }
+
+    private static func exploreFilters(_ action: [String: Any]) -> [SourceExploreFilter] {
+        if let filters = action["requestFilters"] {
+            return parseRequestFilters(filters)
+        }
+        let more = moreKeysObject(action["moreKeys"])
+        if let filters = more?["requestFilters"] {
+            return parseRequestFilters(filters)
+        }
+        return []
+    }
+
+    private static func pageSize(in action: [String: Any]) -> Int {
+        if let size = action["pageSize"] as? Int { return size }
+        if let size = action["pageSize"] as? String, let value = Int(size) { return value }
+        let more = moreKeysObject(action["moreKeys"])
+        if let size = more?["pageSize"] as? Int { return size }
+        if let size = more?["pageSize"] as? String, let value = Int(size) { return value }
+        return 0
+    }
+
+    private static func moreKeysObject(_ raw: Any?) -> [String: Any]? {
+        if let dict = raw as? [String: Any] { return dict }
+        if let text = raw as? String,
+           let data = text.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return dict
+        }
+        return nil
+    }
+
+    private static func parseRequestFilters(_ raw: Any) -> [SourceExploreFilter] {
+        if let dict = raw as? [String: Any] {
+            let nested = dict.values.contains { $0 is [String: Any] || $0 is [Any] }
+            if nested {
+                return dict.keys.sorted().compactMap { key in
+                    let options = filterOptions(dict[key])
+                    return options.isEmpty ? nil : SourceExploreFilter(key: key, options: options)
+                }
+            }
+            let options = filterOptions(dict)
+            return options.isEmpty ? [] : [SourceExploreFilter(key: "filter", options: options)]
+        }
+        let options = filterOptions(raw)
+        return options.isEmpty ? [] : [SourceExploreFilter(key: "filter", options: options)]
+    }
+
+    private static func filterOptions(_ raw: Any?) -> [SourceExploreOption] {
+        if let dict = raw as? [String: Any] {
+            return dict.keys.sorted().compactMap { label in
+                let value = dict[label]
+                let text: String
+                if let string = value as? String { text = string }
+                else if let number = value as? NSNumber { text = number.stringValue }
+                else { return nil }
+                return SourceExploreOption(label: label, value: text)
+            }
+        }
+        if let array = raw as? [Any] {
+            return array.compactMap { item in
+                if let text = item as? String { return SourceExploreOption(label: text, value: text) }
+                if let dict = item as? [String: Any] {
+                    let label = (dict["name"] as? String) ?? (dict["label"] as? String) ?? (dict["title"] as? String) ?? ""
+                    let value = (dict["value"] as? String) ?? (dict["id"] as? String) ?? label
+                    return label.isEmpty ? nil : SourceExploreOption(label: label, value: value)
+                }
+                return nil
+            }
+        }
+        return []
     }
 
     /// 发现地址经常是多行规则，只补全每一行里的相对链接，避免把整段文本拼到域名后面。

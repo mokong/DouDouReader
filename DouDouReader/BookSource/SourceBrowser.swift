@@ -15,11 +15,12 @@ struct SourceBrowserView: View {
     var onOpen: (UUID) -> Void
 
     // 当前选中的书源。切换后发现、搜索、下载都只走这一条。
-    @State private var selectedSiteID = UserDefaults.standard.string(forKey: BookSourceLibrary.selectionKey) ?? "preset-xiangshu"
+    @State private var selectedSiteID = UserDefaults.standard.string(forKey: BookSourceLibrary.selectionKey) ?? ""
     @State private var selectedChannel = ""
     @State private var filterSelections: [String: String] = [:]
     @State private var selectedSort: String = "newstime"
     @State private var showSwitchSheet = false
+    @State private var showSourceManager = false
 
     // 搜索与发现
     @State private var query = ""
@@ -58,6 +59,15 @@ struct SourceBrowserView: View {
         .toolbar(.visible, for: .navigationBar)
         #endif
         .toolbar {
+            #if os(iOS) || os(visionOS)
+            ToolbarItem(placement: .topBarTrailing) {
+                sourceManagerButton
+            }
+            #else
+            ToolbarItem(placement: .primaryAction) {
+                sourceManagerButton
+            }
+            #endif
             ToolbarItem(placement: .principal) {
                 Button {
                     showSwitchSheet = true
@@ -90,6 +100,11 @@ struct SourceBrowserView: View {
         .sheet(isPresented: $showSwitchSheet) {
             SwitchSiteSheet(selectedID: $selectedSiteID) { item in
                 updateSite(item)
+            }
+        }
+        .sheet(isPresented: $showSourceManager) {
+            NavigationStack {
+                SourceManagerView()
             }
         }
         .onChange(of: showSwitchSheet) { _, isOpen in
@@ -127,8 +142,11 @@ struct SourceBrowserView: View {
                     selectedSiteID = match.id
                 }
             }
-            if let entry = selectedEntry, entry.id != selectedSiteID {
-                selectedSiteID = entry.id
+            if selectedSiteID.isEmpty || selectedEntry?.id != selectedSiteID {
+                if let preferred = preferredDiscoverSource() {
+                    selectedSiteID = preferred.id
+                    UserDefaults.standard.set(preferred.id, forKey: BookSourceLibrary.selectionKey)
+                }
             }
             if ProcessInfo.processInfo.arguments.contains("-searchTest"), !didPreview {
                 didPreview = true
@@ -138,6 +156,16 @@ struct SourceBrowserView: View {
                 await loadDiscover()
             }
         }
+    }
+
+    private var sourceManagerButton: some View {
+        Button {
+            showSourceManager = true
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .foregroundStyle(.white)
+        }
+        .accessibilityLabel("书源管理")
     }
 
     // MARK: - 搜索栏
@@ -398,6 +426,19 @@ struct SourceBrowserView: View {
                 .font(.system(size: 13))
                 .foregroundColor(Color.white.opacity(0.4))
                 .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button("重试") {
+                    Task { await loadDiscover() }
+                }
+                Button("换源") {
+                    showSwitchSheet = true
+                }
+                Button("书源管理") {
+                    showSourceManager = true
+                }
+            }
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
             Spacer()
         }
         .padding(.horizontal, 24)
@@ -477,7 +518,7 @@ struct SourceBrowserView: View {
 
     private var exploreChannels: [ExploreChannel] {
         guard let source = selectedEntry?.source else { return [] }
-        return ExploreURLParser.channels(from: source.exploreRule.urlTemplate)
+        return ExploreURLParser.channels(from: source.exploreRule)
     }
 
     private var currentChannel: ExploreChannel? {
@@ -521,7 +562,19 @@ struct SourceBrowserView: View {
         if channel.urlTemplate.contains("{{sort}}") || channel.urlTemplate.contains("%@sort") {
             selections["sort"] = selectedSort
         }
+        if selections["filter"] == nil {
+            selections["filter"] = channel.filters.first.flatMap { filterSelections[$0.key] ?? $0.options.first?.value } ?? ""
+        }
         return selections
+    }
+
+    /// 没有记住的站点时，优先选 https 书源，避免默认落到已经失效的明文站点。
+    private func preferredDiscoverSource() -> SwitchableSource? {
+        if let saved = switchableSources.first(where: { $0.id == selectedSiteID }) {
+            return saved
+        }
+        return switchableSources.first { $0.source.sourceURL.lowercased().hasPrefix("https://") }
+            ?? switchableSources.first
     }
 
     /// 频道模板是否支持排序变量。
@@ -600,7 +653,7 @@ struct SourceBrowserView: View {
 
         do {
             let books = try await catalog.explore(
-                channelURL: channel.urlTemplate,
+                channel: channel,
                 selections: selectionsForLoad(),
                 page: 1
             )
@@ -629,7 +682,7 @@ struct SourceBrowserView: View {
         defer { loadingMore = false }
         do {
             let books = try await catalog.explore(
-                channelURL: channel.urlTemplate,
+                channel: channel,
                 selections: selectionsForLoad(),
                 page: nextPage
             )

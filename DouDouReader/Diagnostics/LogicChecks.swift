@@ -61,6 +61,7 @@ enum LogicChecks {
         checkTypography(&errors)
         checkLineSpacingConsistency(&errors)
         checkBookCoverAndXiangSeEnhancements(&errors)
+        checkXiangSeRuntime(&errors)
         if BookLibrary.hash("豆豆").count != 64 {
             errors.append("内容哈希长度不对")
         }
@@ -1631,14 +1632,17 @@ enum LogicChecks {
                     return
                 }
                 object.removeValue(forKey: "exploreRule")
+                object.removeValue(forKey: "httpHeaders")
                 if var toc = object["tocRule"] as? [String: Any] {
                     toc.removeValue(forKey: "startAtFirstChapter")
                     toc.removeValue(forKey: "detailRequestTemplate")
+                    toc.removeValue(forKey: "tocRequestTemplate")
                     object["tocRule"] = toc
                 }
                 if var content = object["contentRule"] as? [String: Any] {
                     content.removeValue(forKey: "replaceRules")
                     content.removeValue(forKey: "nextContentURLSelector")
+                    content.removeValue(forKey: "contentRequestTemplate")
                     object["contentRule"] = content
                 }
                 let stripped = try JSONSerialization.data(withJSONObject: object)
@@ -1651,6 +1655,9 @@ enum LogicChecks {
                 }
                 if !decoded.tocRule.detailRequestTemplate.isEmpty || !decoded.contentRule.nextContentURLSelector.isEmpty {
                     errors.append("旧正文/详情规则缺新字段时未回退默认值")
+                }
+                if !decoded.httpHeaders.isEmpty || !decoded.tocRule.tocRequestTemplate.isEmpty || !decoded.contentRule.contentRequestTemplate.isEmpty {
+                    errors.append("旧书源缺请求头或目录/正文模板时未回退默认值")
                 }
                 if !decoded.contentRule.replaceRules.isEmpty {
                     errors.append("旧正文规则缺 replaceRules 时未回退空数组")
@@ -3586,6 +3593,178 @@ enum LogicChecks {
         let explicitStatus = BookMetadataCleaner.clean(category: "都市", status: "状态：完结")
         if explicitStatus.category != "都市" || explicitStatus.status != "完结" {
             errors.append("显式状态归一不符: \(explicitStatus.category)/\(explicitStatus.status)")
+        }
+    }
+
+    /// 香色 bookWorld、JS/POST requestInfo、目录/正文 `%@result` 与发现占位符。
+    private static func checkXiangSeRuntime(_ errors: inout [String]) {
+        var params = XiangSeRequestParams()
+        params.keyWord = "灯塔"
+        params.pageIndex = 2
+        params.pageSize = 20
+        params.filter = "21"
+        params.filters = ["filter": "21", "type": "玄幻"]
+        params.result = "https://xs.test/book/9"
+        let substituted = XiangSeRequest.substitute(
+            "https://xs.test/list/%@filter_%@pageIndex.html?off=%@offset&id=%@&type=%@type",
+            params: params,
+            encodeQuery: false
+        )
+        if substituted != "https://xs.test/list/21_2.html?off=20&id=https://xs.test/book/9&type=玄幻" {
+            errors.append("香色占位符替换不符: \(substituted)")
+        }
+
+        let jsInfo = """
+        @js:
+        return { url: config.host + "/s", POST: true, httpParams: { key: params.keyWord }, httpHeaders: config.httpHeaders };
+        """
+        var jsParams = XiangSeRequestParams()
+        jsParams.keyWord = "灯塔"
+        jsParams.sourceURL = "https://js.test"
+        jsParams.headers = ["X-Source": "xiangse"]
+        guard let jsResolved = XiangSeRequest.resolve(jsInfo, params: jsParams) else {
+            errors.append("香色 JS requestInfo 未能求值")
+            return
+        }
+        if jsResolved.url != "https://js.test/s" || jsResolved.method != "POST" {
+            errors.append("香色 JS requestInfo 未解析出 POST 地址: \(jsResolved.url) \(jsResolved.method)")
+        }
+        if jsResolved.body?.contains("key=") != true || jsResolved.headers["X-Source"] != "xiangse" {
+            errors.append("香色 JS requestInfo 未带上表单或请求头: \(jsResolved.body ?? "nil") \(jsResolved.headers)")
+        }
+
+        let worldJSON = """
+        {
+          "sourceName": "香色分类源",
+          "sourceUrl": "https://world.test",
+          "httpHeaders": { "Referer": "https://world.test/" },
+          "searchBook": {
+            "requestInfo": "@js: return { url: config.host + '/search', POST: true, httpParams: { q: params.keyWord } };",
+            "list": "//li",
+            "bookName": "//a/text()",
+            "detailUrl": "//a/@href"
+          },
+          "bookDetail": { "requestInfo": "/book/%@.html", "bookName": "//h1/text()" },
+          "chapterList": {
+            "requestInfo": "https://world.test/toc?u=%@result",
+            "list": "//div[@id='list']/a",
+            "title": "text",
+            "url": "href"
+          },
+          "chapterContent": {
+            "requestInfo": "https://world.test/read?u=%@result",
+            "content": "//div[@id='content']/text()"
+          },
+          "bookWorld": {
+            "moreKeys": { "pageSize": 20 },
+            "玄幻": {
+              "requestInfo": "/list/%@filter_%@pageIndex.html",
+              "requestFilters": { "filter": { "玄幻": "21", "热血": "22" } },
+              "list": "//li",
+              "bookName": "//a/text()",
+              "detailUrl": "//a/@href"
+            },
+            "都市": {
+              "requestInfo": "/city/%@pageIndex.html",
+              "list": "//li",
+              "bookName": "//a/text()",
+              "detailUrl": "//a/@href"
+            }
+          }
+        }
+        """
+        do {
+            guard let parsed = try BookSourceParser.parse(text: worldJSON).first else {
+                errors.append("香色 bookWorld 源解析为空")
+                return
+            }
+            if parsed.httpHeaders["Referer"] != "https://world.test/" {
+                errors.append("香色 httpHeaders 未解析: \(parsed.httpHeaders)")
+            }
+            if !parsed.searchRule.urlTemplate.hasPrefix("@js:") {
+                errors.append("香色 JS 搜索 requestInfo 被提前抽成静态地址: \(parsed.searchRule.urlTemplate)")
+            }
+            if parsed.tocRule.tocRequestTemplate != "https://world.test/toc?u=%@result" {
+                errors.append("chapterList.requestInfo 未保留: \(parsed.tocRule.tocRequestTemplate)")
+            }
+            if parsed.contentRule.contentRequestTemplate != "https://world.test/read?u=%@result" {
+                errors.append("chapterContent.requestInfo 未保留: \(parsed.contentRule.contentRequestTemplate)")
+            }
+            if parsed.exploreRule.pageSize != 20 {
+                errors.append("bookWorld.pageSize 未解析: \(parsed.exploreRule.pageSize)")
+            }
+            let channels = ExploreURLParser.channels(from: parsed.exploreRule)
+            if channels.map(\.title) != ["玄幻", "都市"] {
+                errors.append("bookWorld 分类频道不符: \(channels.map(\.title))")
+            }
+            let xuanhuan = channels.first
+            if xuanhuan?.urlTemplate.contains("/list/%@filter_%@pageIndex.html") != true {
+                errors.append("bookWorld 分类请求未保留占位符: \(xuanhuan?.urlTemplate ?? "nil")")
+            }
+            if xuanhuan?.filters.first?.options.map(\.value) != ["22", "21"]
+                && xuanhuan?.filters.first?.options.map(\.value).sorted() != ["21", "22"] {
+                errors.append("bookWorld requestFilters 未映射: \(String(describing: xuanhuan?.filters))")
+            }
+        } catch {
+            errors.append("香色 bookWorld 解析失败 \(error)")
+        }
+
+        let runtimeSource = (try? BookSourceParser.parse(text: worldJSON))?.first
+        let runtime = finishAsync { () -> (searchTitle: String, exploreTitle: String, tocTitle: String, body: String) in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [CatalogURLStub.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+
+            guard let source = runtimeSource else { throw ProbeFailure(description: "运行时源为空") }
+            let catalog = RuleBasedBookCatalog(recordID: "xiangse-runtime", source: source, session: session)
+            let searchHTML = """
+            <ul><li><a href="/book/9.html">JS搜到的书</a></li></ul>
+            """
+            let exploreHTML = """
+            <ul><li><a href="/book/9.html">分类里的书</a></li></ul>
+            """
+            let detailHTML = "<html><body><h1>分类里的书</h1></body></html>"
+            let tocHTML = """
+            <div id="list"><a href="/c/1.html">第一章 启程</a></div>
+            """
+            let readHTML = "<div id=\"content\">目录模板拉到的正文。</div>"
+            CatalogURLStub.setRoutes([
+                "/search": (200, Data(searchHTML.utf8)),
+                "/list/21_2.html": (200, Data(exploreHTML.utf8)),
+                "/book/9.html": (200, Data(detailHTML.utf8)),
+                "/toc": (200, Data(tocHTML.utf8)),
+                "/read": (200, Data(readHTML.utf8))
+            ])
+
+            let searched = try await catalog.search(query: "灯塔")
+            let channels = ExploreURLParser.channels(from: source.exploreRule)
+            guard let channel = channels.first else { throw ProbeFailure(description: "没有分类频道") }
+            let explored = try await catalog.explore(channel: channel, selections: ["filter": "21"], page: 2)
+            let opening = try await catalog.fetchOpening(bookID: "9")
+            return (
+                searched.first?.title ?? "",
+                explored.first?.title ?? "",
+                opening.chapters.first?.title ?? "",
+                opening.openingBody
+            )
+        }
+        switch runtime {
+        case .failure(let error):
+            errors.append("香色运行时请求失败 \(error)")
+        case .success(let result):
+            if result.searchTitle != "JS搜到的书" {
+                errors.append("JS/POST 搜索未命中: \(result.searchTitle)")
+            }
+            if result.exploreTitle != "分类里的书" {
+                errors.append("bookWorld 分类页未按 %@filter/%@pageIndex 请求: \(result.exploreTitle)")
+            }
+            if result.tocTitle != "第一章 启程" {
+                errors.append("chapterList.requestInfo 未按 %@result 拉目录: \(result.tocTitle)")
+            }
+            if !result.body.contains("目录模板拉到的正文。") {
+                errors.append("chapterContent.requestInfo 未按 %@result 拉正文: \(result.body)")
+            }
         }
     }
 }

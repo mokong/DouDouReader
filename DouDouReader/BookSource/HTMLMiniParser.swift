@@ -65,6 +65,74 @@ nonisolated enum RuleJSEvaluator {
         return input
     }
 
+    /// 执行香色 `requestInfo` 脚本。注入 `config` / `params`，返回字符串或请求对象。
+    static func evaluateRequest(script: String, params: XiangSeRequestParams) -> Any? {
+        let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let context = JSContext() else { return nil }
+
+        context.evaluateScript("""
+        var console = { log: function() {} };
+        function atob(str) {
+            try {
+                return decodeURIComponent(escape(globalThis.atob ? globalThis.atob(str) : str));
+            } catch(e) {
+                return str;
+            }
+        }
+        function btoa(str) {
+            try {
+                return globalThis.btoa ? globalThis.btoa(unescape(encodeURIComponent(str))) : str;
+            } catch(e) {
+                return str;
+            }
+        }
+        """)
+        let host = URL(string: params.sourceURL)?.host ?? params.sourceURL
+        // 香色脚本里 `config.host` 通常是书源根地址，例如 `config.host + "/api/..."`。
+        let config: [String: Any] = [
+            "host": params.sourceURL,
+            "url": params.sourceURL,
+            "sourceUrl": params.sourceURL,
+            "httpHeaders": params.headers
+        ]
+        let jsParams: [String: Any] = [
+            "keyWord": params.keyWord,
+            "keyword": params.keyWord,
+            "pageIndex": params.pageIndex,
+            "pageSize": params.pageSize,
+            "filter": params.filter,
+            "filters": params.filters,
+            "result": params.result,
+            "offset": params.offset
+        ]
+        context.setObject(config, forKeyedSubscript: "config" as NSString)
+        context.setObject(jsParams, forKeyedSubscript: "params" as NSString)
+        context.setObject(params.result, forKeyedSubscript: "result" as NSString)
+        context.setObject(params.sourceURL, forKeyedSubscript: "baseUrl" as NSString)
+        context.setObject(host, forKeyedSubscript: "host" as NSString)
+
+        var jsCode = trimmed
+        if !jsCode.contains("return") && !jsCode.hasPrefix("(function") {
+            jsCode = "return (" + jsCode + ");"
+        }
+        let wrapped = "(function() { " + jsCode + " })();"
+        guard let output = context.evaluateScript(wrapped), !output.isUndefined, !output.isNull else {
+            return nil
+        }
+        if output.isArray {
+            return output.toArray()
+        }
+        if output.isObject, let dict = output.toDictionary() {
+            var mapped: [String: Any] = [:]
+            for (key, value) in dict {
+                mapped["\(key)"] = value
+            }
+            return mapped
+        }
+        let text = output.toString()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text.isEmpty ? nil : text
+    }
+
     private static let returnRegex: NSRegularExpression? = {
         try? NSRegularExpression(pattern: #"return\s*['"]([^'"]*)['"]"#)
     }()

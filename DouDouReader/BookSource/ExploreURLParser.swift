@@ -23,6 +23,14 @@ nonisolated struct ExploreChannel: Identifiable, Equatable, Sendable {
     var title: String
     var urlTemplate: String
     var filters: [ExploreFilter]
+    var listSelector: String = ""
+    var nameSelector: String = ""
+    var authorSelector: String = ""
+    var detailURLSelector: String = ""
+    var summarySelector: String = ""
+    var coverSelector: String = ""
+    var categorySelector: String = ""
+    var statusSelector: String = ""
 
     func defaultSelections() -> [String: String] {
         var map: [String: String] = [:]
@@ -53,13 +61,44 @@ nonisolated enum ExploreURLParser {
         return result
     }
 
-    /// 把 `{{page}}` 和筛选占位符替换成当前选择。
-    static func resolve(template: String, selections: [String: String], page: Int) -> String {
-        var text = template
-        let pageText = String(max(page, 1))
-        for token in ["{{page}}", "{{pageIndex}}", "%@pageIndex", "%@page"] {
-            text = text.replacingOccurrences(of: token, with: pageText)
+    /// 把发现规则转成频道。香色 `bookWorld` 解析出的 `channels` 优先，否则解析 `urlTemplate`。
+    static func channels(from rule: SourceExploreRule) -> [ExploreChannel] {
+        if !rule.channels.isEmpty {
+            return rule.channels.enumerated().map { index, channel in
+                let title = channel.title.isEmpty ? "全部" : channel.title
+                return ExploreChannel(
+                    id: "\(index)-\(title)",
+                    title: title,
+                    urlTemplate: channel.requestInfo,
+                    filters: channel.filters.map { filter in
+                        ExploreFilter(
+                            key: filter.key,
+                            title: filter.key,
+                            options: filter.options.map { ExploreOption(label: $0.label, value: $0.value) }
+                        )
+                    },
+                    listSelector: channel.listSelector,
+                    nameSelector: channel.nameSelector,
+                    authorSelector: channel.authorSelector,
+                    detailURLSelector: channel.detailURLSelector,
+                    summarySelector: channel.summarySelector,
+                    coverSelector: channel.coverSelector,
+                    categorySelector: channel.categorySelector,
+                    statusSelector: channel.statusSelector
+                )
+            }
         }
+        return channels(from: rule.urlTemplate)
+    }
+
+    /// 把 `{{page}}` 和筛选占位符替换成当前选择。
+    static func resolve(template: String, selections: [String: String], page: Int, pageSize: Int = 20) -> String {
+        var params = XiangSeRequestParams()
+        params.pageIndex = max(page, 1)
+        params.pageSize = pageSize > 0 ? pageSize : 20
+        params.filters = selections
+        params.filter = selections["filter"] ?? selections.values.first ?? ""
+        var text = XiangSeRequest.substitute(template, params: params, encodeQuery: true)
         for (key, value) in selections {
             let encoded = encode(value)
             text = text.replacingOccurrences(of: "{{\(key)}}", with: encoded)

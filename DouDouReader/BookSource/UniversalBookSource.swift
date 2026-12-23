@@ -23,7 +23,106 @@ enum BookSourceKind: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// 香色 `bookWorld` 里的一个分类频道。各频道可以有自己的请求和选择器。
+nonisolated struct SourceExploreChannel: Codable, Sendable, Equatable {
+    var title: String = ""
+    var requestInfo: String = ""
+    var listSelector: String = ""
+    var nameSelector: String = ""
+    var authorSelector: String = ""
+    var detailURLSelector: String = ""
+    var summarySelector: String = ""
+    var coverSelector: String = ""
+    var categorySelector: String = ""
+    var statusSelector: String = ""
+    var filters: [SourceExploreFilter] = []
+
+    nonisolated init(
+        title: String = "",
+        requestInfo: String = "",
+        listSelector: String = "",
+        nameSelector: String = "",
+        authorSelector: String = "",
+        detailURLSelector: String = "",
+        summarySelector: String = "",
+        coverSelector: String = "",
+        categorySelector: String = "",
+        statusSelector: String = "",
+        filters: [SourceExploreFilter] = []
+    ) {
+        self.title = title
+        self.requestInfo = requestInfo
+        self.listSelector = listSelector
+        self.nameSelector = nameSelector
+        self.authorSelector = authorSelector
+        self.detailURLSelector = detailURLSelector
+        self.summarySelector = summarySelector
+        self.coverSelector = coverSelector
+        self.categorySelector = categorySelector
+        self.statusSelector = statusSelector
+        self.filters = filters
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title, requestInfo, listSelector, nameSelector, authorSelector
+        case detailURLSelector, summarySelector, coverSelector
+        case categorySelector, statusSelector, filters
+    }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        requestInfo = try container.decodeIfPresent(String.self, forKey: .requestInfo) ?? ""
+        listSelector = try container.decodeIfPresent(String.self, forKey: .listSelector) ?? ""
+        nameSelector = try container.decodeIfPresent(String.self, forKey: .nameSelector) ?? ""
+        authorSelector = try container.decodeIfPresent(String.self, forKey: .authorSelector) ?? ""
+        detailURLSelector = try container.decodeIfPresent(String.self, forKey: .detailURLSelector) ?? ""
+        summarySelector = try container.decodeIfPresent(String.self, forKey: .summarySelector) ?? ""
+        coverSelector = try container.decodeIfPresent(String.self, forKey: .coverSelector) ?? ""
+        categorySelector = try container.decodeIfPresent(String.self, forKey: .categorySelector) ?? ""
+        statusSelector = try container.decodeIfPresent(String.self, forKey: .statusSelector) ?? ""
+        filters = try container.decodeIfPresent([SourceExploreFilter].self, forKey: .filters) ?? []
+    }
+}
+
+nonisolated struct SourceExploreFilter: Codable, Sendable, Equatable {
+    var key: String = ""
+    var options: [SourceExploreOption] = []
+
+    nonisolated init(key: String = "", options: [SourceExploreOption] = []) {
+        self.key = key
+        self.options = options
+    }
+
+    private enum CodingKeys: String, CodingKey { case key, options }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decodeIfPresent(String.self, forKey: .key) ?? ""
+        options = try container.decodeIfPresent([SourceExploreOption].self, forKey: .options) ?? []
+    }
+}
+
+nonisolated struct SourceExploreOption: Codable, Sendable, Equatable {
+    var label: String = ""
+    var value: String = ""
+
+    nonisolated init(label: String = "", value: String = "") {
+        self.label = label
+        self.value = value
+    }
+
+    private enum CodingKeys: String, CodingKey { case label, value }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = try container.decodeIfPresent(String.self, forKey: .label) ?? ""
+        value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+    }
+}
+
 /// 发现规则。频道和筛选项写在 urlTemplate 里，选择器为空时执行阶段回退到搜索规则。
+/// 香色 `bookWorld` 解析结果放在 `channels`；非空时发现页优先用它。
 nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
     var urlTemplate: String = ""
     var listSelector: String = ""
@@ -34,6 +133,10 @@ nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
     var coverSelector: String = ""
     var categorySelector: String = ""
     var statusSelector: String = ""
+    /// 结构化发现频道。空数组表示继续解析 `urlTemplate`。
+    var channels: [SourceExploreChannel] = []
+    /// `bookWorld.moreKeys.pageSize`，用于 `%@offset`。0 表示按 20 估算。
+    var pageSize: Int = 0
 
     nonisolated init(
         urlTemplate: String = "",
@@ -44,7 +147,9 @@ nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
         summarySelector: String = "",
         coverSelector: String = "",
         categorySelector: String = "",
-        statusSelector: String = ""
+        statusSelector: String = "",
+        channels: [SourceExploreChannel] = [],
+        pageSize: Int = 0
     ) {
         self.urlTemplate = urlTemplate
         self.listSelector = listSelector
@@ -55,12 +160,14 @@ nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
         self.coverSelector = coverSelector
         self.categorySelector = categorySelector
         self.statusSelector = statusSelector
+        self.channels = channels
+        self.pageSize = pageSize
     }
 
     private enum CodingKeys: String, CodingKey {
         case urlTemplate, listSelector, nameSelector, authorSelector
         case detailURLSelector, summarySelector, coverSelector
-        case categorySelector, statusSelector
+        case categorySelector, statusSelector, channels, pageSize
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -74,6 +181,8 @@ nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
         coverSelector = try container.decodeIfPresent(String.self, forKey: .coverSelector) ?? ""
         categorySelector = try container.decodeIfPresent(String.self, forKey: .categorySelector) ?? ""
         statusSelector = try container.decodeIfPresent(String.self, forKey: .statusSelector) ?? ""
+        channels = try container.decodeIfPresent([SourceExploreChannel].self, forKey: .channels) ?? []
+        pageSize = try container.decodeIfPresent(Int.self, forKey: .pageSize) ?? 0
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -87,6 +196,8 @@ nonisolated struct SourceExploreRule: Codable, Sendable, Equatable {
         try container.encode(coverSelector, forKey: .coverSelector)
         try container.encode(categorySelector, forKey: .categorySelector)
         try container.encode(statusSelector, forKey: .statusSelector)
+        try container.encode(channels, forKey: .channels)
+        try container.encode(pageSize, forKey: .pageSize)
     }
 }
 
@@ -111,6 +222,8 @@ nonisolated struct UniversalBookSource: Identifiable, Codable, Sendable, Equatab
 
     // 原始 JSON 配置（用于持久化与调试）
     var rawJSON: String
+    /// 香色书源全局 `httpHeaders`，请求时覆盖默认浏览器头。
+    var httpHeaders: [String: String] = [:]
 
     nonisolated init(
         id: String = UUID().uuidString,
@@ -124,7 +237,8 @@ nonisolated struct UniversalBookSource: Identifiable, Codable, Sendable, Equatab
         tocRule: SourceTocRule = SourceTocRule(),
         contentRule: SourceContentRule = SourceContentRule(),
         exploreRule: SourceExploreRule = SourceExploreRule(),
-        rawJSON: String = ""
+        rawJSON: String = "",
+        httpHeaders: [String: String] = [:]
     ) {
         self.id = id
         self.kind = kind
@@ -138,11 +252,12 @@ nonisolated struct UniversalBookSource: Identifiable, Codable, Sendable, Equatab
         self.contentRule = contentRule
         self.exploreRule = exploreRule
         self.rawJSON = rawJSON
+        self.httpHeaders = httpHeaders
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, name, sourceURL, group, enabled, weight
-        case searchRule, tocRule, contentRule, exploreRule, rawJSON
+        case searchRule, tocRule, contentRule, exploreRule, rawJSON, httpHeaders
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -159,6 +274,7 @@ nonisolated struct UniversalBookSource: Identifiable, Codable, Sendable, Equatab
         contentRule = try container.decodeIfPresent(SourceContentRule.self, forKey: .contentRule) ?? SourceContentRule()
         exploreRule = try container.decodeIfPresent(SourceExploreRule.self, forKey: .exploreRule) ?? SourceExploreRule()
         rawJSON = try container.decodeIfPresent(String.self, forKey: .rawJSON) ?? ""
+        httpHeaders = try container.decodeIfPresent([String: String].self, forKey: .httpHeaders) ?? [:]
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -175,6 +291,7 @@ nonisolated struct UniversalBookSource: Identifiable, Codable, Sendable, Equatab
         try container.encode(contentRule, forKey: .contentRule)
         try container.encode(exploreRule, forKey: .exploreRule)
         try container.encode(rawJSON, forKey: .rawJSON)
+        try container.encode(httpHeaders, forKey: .httpHeaders)
     }
 }
 
@@ -300,6 +417,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
     var infoCoverSelector: String = ""
     /// 详情页 URL 模板（香色 bookDetail.requestInfo 规范化后的结果）。搜索结果只给出纯书号时用它拼装详情页地址。
     var detailRequestTemplate: String = ""
+    /// 香色 `chapterList.requestInfo`。可含 `%@result` 或 `@js:`，空串表示沿用详情页地址。
+    var tocRequestTemplate: String = ""
 
     nonisolated init(
         tocURLSelector: String = "",
@@ -310,7 +429,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         infoNameSelector: String = "",
         infoAuthorSelector: String = "",
         infoCoverSelector: String = "",
-        detailRequestTemplate: String = ""
+        detailRequestTemplate: String = "",
+        tocRequestTemplate: String = ""
     ) {
         self.tocURLSelector = tocURLSelector
         self.listSelector = listSelector
@@ -321,12 +441,13 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         self.infoAuthorSelector = infoAuthorSelector
         self.infoCoverSelector = infoCoverSelector
         self.detailRequestTemplate = detailRequestTemplate
+        self.tocRequestTemplate = tocRequestTemplate
     }
 
     private enum CodingKeys: String, CodingKey {
         case tocURLSelector, listSelector, nameSelector, urlSelector, startAtFirstChapter
         case infoNameSelector, infoAuthorSelector, infoCoverSelector
-        case detailRequestTemplate
+        case detailRequestTemplate, tocRequestTemplate
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -340,6 +461,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         infoAuthorSelector = try container.decodeIfPresent(String.self, forKey: .infoAuthorSelector) ?? ""
         infoCoverSelector = try container.decodeIfPresent(String.self, forKey: .infoCoverSelector) ?? ""
         detailRequestTemplate = try container.decodeIfPresent(String.self, forKey: .detailRequestTemplate) ?? ""
+        tocRequestTemplate = try container.decodeIfPresent(String.self, forKey: .tocRequestTemplate) ?? ""
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -353,6 +475,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         try container.encode(infoAuthorSelector, forKey: .infoAuthorSelector)
         try container.encode(infoCoverSelector, forKey: .infoCoverSelector)
         try container.encode(detailRequestTemplate, forKey: .detailRequestTemplate)
+        try container.encode(tocRequestTemplate, forKey: .tocRequestTemplate)
     }
 }
 
@@ -364,19 +487,23 @@ nonisolated struct SourceContentRule: Codable, Sendable, Equatable {
     var replaceRules: [String] = []
     /// 章节内分页的下一页链接选择器，为空时由启发式识别「下一页」。
     var nextContentURLSelector: String = ""
+    /// 香色 `chapterContent.requestInfo`。可含 `%@result` 或 `@js:`，空串表示直接请求章节地址。
+    var contentRequestTemplate: String = ""
 
     nonisolated init(
         contentSelector: String = "",
         replaceRules: [String] = [],
-        nextContentURLSelector: String = ""
+        nextContentURLSelector: String = "",
+        contentRequestTemplate: String = ""
     ) {
         self.contentSelector = contentSelector
         self.replaceRules = replaceRules
         self.nextContentURLSelector = nextContentURLSelector
+        self.contentRequestTemplate = contentRequestTemplate
     }
 
     private enum CodingKeys: String, CodingKey {
-        case contentSelector, replaceRules, nextContentURLSelector
+        case contentSelector, replaceRules, nextContentURLSelector, contentRequestTemplate
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -384,6 +511,7 @@ nonisolated struct SourceContentRule: Codable, Sendable, Equatable {
         contentSelector = try container.decodeIfPresent(String.self, forKey: .contentSelector) ?? ""
         replaceRules = try container.decodeIfPresent([String].self, forKey: .replaceRules) ?? []
         nextContentURLSelector = try container.decodeIfPresent(String.self, forKey: .nextContentURLSelector) ?? ""
+        contentRequestTemplate = try container.decodeIfPresent(String.self, forKey: .contentRequestTemplate) ?? ""
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -391,5 +519,6 @@ nonisolated struct SourceContentRule: Codable, Sendable, Equatable {
         try container.encode(contentSelector, forKey: .contentSelector)
         try container.encode(replaceRules, forKey: .replaceRules)
         try container.encode(nextContentURLSelector, forKey: .nextContentURLSelector)
+        try container.encode(contentRequestTemplate, forKey: .contentRequestTemplate)
     }
 }
