@@ -21,6 +21,7 @@ struct SourceBrowserView: View {
     @State private var selectedSort: String = "newstime"
     @State private var showSwitchSheet = false
     @State private var showSourceManager = false
+    @State private var pendingDetail: BookDetailDraft?
 
     // 搜索与发现
     @State private var query = ""
@@ -105,6 +106,22 @@ struct SourceBrowserView: View {
         .sheet(isPresented: $showSourceManager) {
             NavigationStack {
                 SourceManagerView()
+            }
+        }
+        .sheet(item: $pendingDetail) { draft in
+            BookDetailSheet(
+                draft: draft,
+                catalog: activeCatalog as? any IncrementalBookCatalog
+            ) {
+                pendingDetail = nil
+                Task {
+                    await openOrDownloadBook(
+                        title: draft.title,
+                        author: draft.author,
+                        bookID: draft.bookID,
+                        coverURL: draft.coverURL
+                    )
+                }
             }
         }
         .onChange(of: showSwitchSheet) { _, isOpen in
@@ -369,10 +386,11 @@ struct SourceBrowserView: View {
                         author: book.author.isEmpty ? "未知作者" : book.author,
                         category: book.category.isEmpty ? (selectedEntry?.name ?? "发现") : book.category,
                         status: book.status.isEmpty ? "在线" : book.status,
-                        summary: book.summary.isEmpty ? "点击阅读第一章。" : book.summary,
+                        summary: book.summary.isEmpty ? "点击查看详情和目录。" : book.summary,
                         badge: badge,
                         bookID: book.id,
-                        coverURL: book.coverURL
+                        coverURL: book.coverURL,
+                        latestChapter: book.latestChapter
                     )
                 }
                 if isDiscover {
@@ -455,10 +473,21 @@ struct SourceBrowserView: View {
         summary: String,
         badge: String,
         bookID: String,
-        coverURL: String = ""
+        coverURL: String = "",
+        latestChapter: String = ""
     ) -> some View {
         Button {
-            Task { await openOrDownloadBook(title: title, author: author, bookID: bookID, coverURL: coverURL) }
+            pendingDetail = BookDetailDraft(
+                title: title,
+                author: author,
+                summary: summary,
+                category: category,
+                status: status,
+                coverURL: coverURL,
+                bookID: bookID,
+                sourceID: selectedEntry?.id ?? "",
+                latestChapter: latestChapter
+            )
         } label: {
             HStack(alignment: .top, spacing: 14) {
                 // 左侧封面图（艺术阴影与右上红角标）
@@ -1354,6 +1383,7 @@ struct SourceManagerView: View {
 
     private func importSources(_ parsedList: [UniversalBookSource], subscriptionURL: String = "") {
         var seenHosts = Set(sources.map { BookSourceLibrary.hostKey($0.baseURL) })
+        var inserted: [SourceRecord] = []
         for source in parsedList {
             let normalizedURL = source.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
             // 同站（按 host）多名字也视为重复；导入批次内部也去重。
@@ -1375,8 +1405,34 @@ struct SourceManagerView: View {
                 weight: source.weight
             )
             modelContext.insert(record)
+            inserted.append(record)
         }
         try? modelContext.save()
+        if !inserted.isEmpty {
+            Task { await probeImported(inserted) }
+        }
+    }
+
+    /// 导入后探测分类或搜索。解析不到书的源先停用；网络失败的源保持启用并计入未验证。
+    private func probeImported(_ records: [SourceRecord]) async {
+        var disabled = 0
+        var unverified = 0
+        for record in records {
+            guard let decoded = try? BookSourceParser.decodeSingleSource(json: record.rawJSON) else { continue }
+            switch await SourceAvailability.probe(decoded) {
+            case .books:
+                break
+            case .empty:
+                record.enabled = false
+                disabled += 1
+            case .unreachable:
+                unverified += 1
+            }
+        }
+        try? modelContext.save()
+        if disabled > 0 || unverified > 0 {
+            errorText = "已检测新书源：\(disabled) 个没有返回书籍，已停用；\(unverified) 个暂时无法访问，仍保持启用。"
+        }
     }
 
     /// 本地选择 .xbs / .json 文件导入。xbs 会先在 BookSourceParser 里自动解密。

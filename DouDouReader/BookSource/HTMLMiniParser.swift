@@ -33,6 +33,7 @@ nonisolated enum RuleJSEvaluator {
         context.setObject(joined, forKeyedSubscript: "result" as NSString)
         context.setObject(input, forKeyedSubscript: "results" as NSString)
         context.setObject(baseURL, forKeyedSubscript: "baseUrl" as NSString)
+        RuleJSEvaluator.installNativeTool(into: context)
 
         var jsCode = trimmed
         if !jsCode.contains("return ") && !jsCode.hasPrefix("(function") {
@@ -106,7 +107,7 @@ nonisolated enum RuleJSEvaluator {
             "offset": params.offset
         ]
         context.setObject(config, forKeyedSubscript: "config" as NSString)
-        context.setObject(jsParams, forKeyedSubscript: "params" as NSString)
+        RuleJSEvaluator.installNativeTool(into: context, params: jsParams)
         context.setObject(params.result, forKeyedSubscript: "result" as NSString)
         context.setObject(params.sourceURL, forKeyedSubscript: "baseUrl" as NSString)
         context.setObject(host, forKeyedSubscript: "host" as NSString)

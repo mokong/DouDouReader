@@ -62,6 +62,7 @@ enum LogicChecks {
         checkLineSpacingConsistency(&errors)
         checkBookCoverAndXiangSeEnhancements(&errors)
         checkXiangSeRuntime(&errors)
+        checkXiangSeFollowups(&errors)
         if BookLibrary.hash("豆豆").count != 64 {
             errors.append("内容哈希长度不对")
         }
@@ -1637,6 +1638,7 @@ enum LogicChecks {
                     toc.removeValue(forKey: "startAtFirstChapter")
                     toc.removeValue(forKey: "detailRequestTemplate")
                     toc.removeValue(forKey: "tocRequestTemplate")
+                    toc.removeValue(forKey: "nextTocURLSelector")
                     object["tocRule"] = toc
                 }
                 if var content = object["contentRule"] as? [String: Any] {
@@ -1656,7 +1658,7 @@ enum LogicChecks {
                 if !decoded.tocRule.detailRequestTemplate.isEmpty || !decoded.contentRule.nextContentURLSelector.isEmpty {
                     errors.append("旧正文/详情规则缺新字段时未回退默认值")
                 }
-                if !decoded.httpHeaders.isEmpty || !decoded.tocRule.tocRequestTemplate.isEmpty || !decoded.contentRule.contentRequestTemplate.isEmpty {
+                if !decoded.httpHeaders.isEmpty || !decoded.tocRule.tocRequestTemplate.isEmpty || !decoded.contentRule.contentRequestTemplate.isEmpty || !decoded.tocRule.nextTocURLSelector.isEmpty {
                     errors.append("旧书源缺请求头或目录/正文模板时未回退默认值")
                 }
                 if !decoded.contentRule.replaceRules.isEmpty {
@@ -3764,6 +3766,113 @@ enum LogicChecks {
             }
             if !result.body.contains("目录模板拉到的正文。") {
                 errors.append("chapterContent.requestInfo 未按 %@result 拉正文: \(result.body)")
+            }
+        }
+    }
+
+    /// 导入探测、目录分页、nativeTool 与验证页识别。
+    private static func checkXiangSeFollowups(_ errors: inout [String]) {
+        if XiangSeNativeTool().md5Encode("abc") != "900150983cd24fb0d6963f7d28e17f72" {
+            errors.append("nativeTool.md5Encode 结果不符")
+        }
+        let plain = XiangSeNativeTool().dataByAesDecryptWithBase64StringWithKeyWithIv(
+            "emXfXv5G6YtcRuaqXMxEjw==",
+            "1234567890123456",
+            "1234567890123456"
+        )
+        if plain != "hello-xiangse" {
+            errors.append("nativeTool AES 解密不符: \(plain)")
+        }
+        let jsPlain = RuleJSEvaluator.evaluate(
+            script: "return params.nativeTool.Base64DecodeToString('emXfXv5G6YtcRuaqXMxEjw==', '1234567890123456', 'AES/CBC/PKCS5Padding', '1234567890123456')",
+            input: [],
+            baseURL: ""
+        ).first ?? ""
+        if jsPlain != "hello-xiangse" {
+            errors.append("脚本未通过 nativeTool 解密: \(jsPlain)")
+        }
+        if !SourceWebFetcher.looksLikeChallenge(Data("<html>Just a moment...</html>".utf8))
+            || SourceWebFetcher.looksLikeChallenge(Data("<html>普通小说页</html>".utf8)) {
+            errors.append("验证页识别不符")
+        }
+
+        let tocJSON = """
+        {
+          "sourceName": "目录分页源",
+          "sourceUrl": "https://tocpage.test",
+          "searchBook": { "requestInfo": "/s?q=%@keyWord", "list": "//li", "bookName": "//a/text()" },
+          "bookDetail": { "bookName": "//h1/text()" },
+          "chapterList": {
+            "list": "//div[@id='list']/a",
+            "title": "text",
+            "url": "href",
+            "nextPageUrl": "//a[@id='next']/@href"
+          },
+          "chapterContent": { "content": "//div[@id='content']/text()" }
+        }
+        """
+        do {
+            guard let parsed = try BookSourceParser.parse(text: tocJSON).first else {
+                errors.append("目录分页源解析为空")
+                return
+            }
+            if parsed.tocRule.nextTocURLSelector != "//a[@id='next']/@href" {
+                errors.append("chapterList.nextPageUrl 未映射: \(parsed.tocRule.nextTocURLSelector)")
+            }
+        } catch {
+            errors.append("目录分页源解析失败 \(error)")
+        }
+
+        let tocSource = (try? BookSourceParser.parse(text: tocJSON))?.first
+        let follow = finishAsync { () -> (chapters: [String], probe: SourceAvailability.Outcome, empty: SourceAvailability.Outcome) in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [CatalogURLStub.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+
+            guard let source = tocSource else { throw ProbeFailure(description: "目录分页源为空") }
+            let catalog = RuleBasedBookCatalog(recordID: "toc-page", source: source, session: session)
+            let detail = """
+            <html><body><h1>分页目录书</h1>
+            <div id="list"><a href="/c/1.html">第一章</a></div>
+            <a id="next" href="/book/1/toc2.html">下一页</a>
+            </body></html>
+            """
+            let toc2 = """
+            <div id="list"><a href="/c/2.html">第二章</a></div>
+            """
+            CatalogURLStub.setRoutes([
+                "/book/1": (200, Data(detail.utf8)),
+                "/book/1/toc2.html": (200, Data(toc2.utf8)),
+                "/c/1.html": (200, Data("<div id=\"content\">一</div>".utf8)),
+                "/s": (200, Data("<ul><li><a href=\"/book/1\">分页目录书</a></li></ul>".utf8))
+            ])
+            let toc = try await catalog.fetchTOC(bookID: "/book/1")
+
+            var live = source
+            live.exploreRule = SourceExploreRule()
+            live.searchRule.urlTemplate = "https://tocpage.test/s?q=%@keyWord"
+            live.searchRule.listSelector = "//li"
+            live.searchRule.nameSelector = "//a/text()"
+            live.searchRule.detailURLSelector = "//a/@href"
+            let probe = await SourceAvailability.probe(live, session: session)
+
+            CatalogURLStub.setRoutes(["/s": (200, Data("<ul></ul>".utf8))])
+            let empty = await SourceAvailability.probe(live, session: session)
+            return (toc.chapters.map(\.title), probe, empty)
+        }
+        switch follow {
+        case .failure(let error):
+            errors.append("目录分页或导入探测失败 \(error)")
+        case .success(let result):
+            if result.chapters != ["第一章", "第二章"] {
+                errors.append("目录下一页未拼接: \(result.chapters)")
+            }
+            if result.probe != .books {
+                errors.append("可用书源探测未返回书籍: \(result.probe)")
+            }
+            if result.empty != .empty {
+                errors.append("空结果书源探测未判定为空: \(result.empty)")
             }
         }
     }

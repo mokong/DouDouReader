@@ -204,6 +204,7 @@ enum BookSourceParser {
             tocRule.listSelector = ruleToc["chapterList"] as? String ?? ""
             tocRule.nameSelector = (ruleToc["chapterName"] as? String) ?? (ruleToc["name"] as? String) ?? ""
             tocRule.urlSelector = (ruleToc["chapterUrl"] as? String) ?? (ruleToc["url"] as? String) ?? ""
+            tocRule.nextTocURLSelector = (ruleToc["nextTocUrl"] as? String) ?? ""
         }
 
         // 正文规则
@@ -349,6 +350,9 @@ enum BookSourceParser {
             tocRule.nameSelector = chapterAction["title"] as? String ?? ""
             tocRule.urlSelector = (chapterAction["url"] as? String) ?? (chapterAction["detailUrl"] as? String) ?? ""
             tocRule.tocRequestTemplate = xiangseRequestInfo(chapterAction["requestInfo"], baseURL: sourceUrl)
+            tocRule.nextTocURLSelector = (chapterAction["nextPageUrl"] as? String)
+                ?? (chapterAction["nextTocUrl"] as? String)
+                ?? ""
         }
 
         // 正文规则 chapterContent

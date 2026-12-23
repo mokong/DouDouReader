@@ -699,6 +699,14 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
                     }
                     throw SourceError.detailedBadResponse("HTTP \(http.statusCode)（书源服务器发生内部故障）")
                 }
+                if http.statusCode == 403 || SourceWebFetcher.looksLikeChallenge(data) {
+                    if let rendered = await renderedChallengePage(request: request) {
+                        return rendered
+                    }
+                    if http.statusCode == 403 {
+                        throw SourceError.detailedBadResponse("HTTP 403 Forbidden（书源站点启用了反爬保护或 Cloudflare 防护，已拦截请求）")
+                    }
+                }
                 return (data, http)
             } catch let error as URLError {
                 if (error.code == .timedOut || error.code == .networkConnectionLost), attempt == 0 {
@@ -721,12 +729,30 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             throw SourceError.notFound
         }
         if http.statusCode == 403 {
-            throw SourceError.detailedBadResponse("HTTP 403 Forbidden（书源站点启用了反爬保护或 Cloudflare 防护，已拦截请求）")
+            return (data, http)
         }
         if !(200..<300).contains(http.statusCode) && !(500...599).contains(http.statusCode) {
             throw SourceError.detailedBadResponse("HTTP 状态码 \(http.statusCode)")
         }
         return (data, http)
+    }
+
+    /// 验证页交给系统 WebView 渲染。失败时返回 nil，由调用方维持原来的错误语义。
+    private func renderedChallengePage(request: URLRequest) async -> (Data, HTTPURLResponse)? {
+        guard let url = request.url else { return nil }
+        var headers: [String: String] = [:]
+        for (key, value) in request.allHTTPHeaderFields ?? [:] {
+            headers[key] = value
+        }
+        do {
+            let html = try await SourceWebFetcher.html(for: url, headers: headers)
+            guard let rendered = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html; charset=utf-8"]) else {
+                return nil
+            }
+            return (Data(html.utf8), rendered)
+        } catch {
+            return nil
+        }
     }
 
     private func mapURLError(_ urlError: URLError) -> SourceError {
@@ -857,7 +883,9 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
                 let root = HTMLMiniParser.parse(text)
                 let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
                 let entries = chapterEntries(from: nodes, pageURL: tocURL)
-                if !entries.isEmpty { return entries }
+                if !entries.isEmpty {
+                    return await appendFollowingTOCPages(firstRoot: root, firstURL: tocURL, listRule: listRule, initial: entries)
+                }
             } catch {
                 // 目录专用请求失败时，继续走详情页和候选目录地址。
             }
@@ -887,11 +915,47 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
             let entries = chapterEntries(from: nodes, pageURL: candidate)
             if !entries.isEmpty {
-                return entries
+                return await appendFollowingTOCPages(firstRoot: root, firstURL: candidate, listRule: listRule, initial: entries)
             }
         }
         if let transport { throw transport }
         throw SourceError.emptyBook
+    }
+
+    /// 按目录下一页选择器继续抓后续目录页，最多 20 页，并用已见地址防止回环。
+    private func appendFollowingTOCPages(
+        firstRoot: HTMLNode,
+        firstURL: URL,
+        listRule: String,
+        initial: [(title: String, url: URL)]
+    ) async -> [(title: String, url: URL)] {
+        let selector = source.tocRule.nextTocURLSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selector.isEmpty else { return initial }
+        var all = initial
+        var seen = Set(initial.map { $0.url.absoluteString })
+        var visited: Set<String> = [firstURL.absoluteString]
+        var root = firstRoot
+        var pageURL = firstURL
+        for _ in 0..<20 {
+            guard let href = HTMLMiniParser.queryStrings(root: root, rule: selector).first,
+                  let next = resolveURL(href, relativeTo: pageURL.absoluteString),
+                  visited.insert(next.absoluteString).inserted else { break }
+            do {
+                var request = URLRequest(url: next)
+                request.timeoutInterval = 20
+                applyBrowserHeaders(to: &request, baseURL: next)
+                let (data, response) = try await loadData(request: request)
+                root = HTMLMiniParser.parse(decode(data, response: response))
+                pageURL = next
+                let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
+                for entry in chapterEntries(from: nodes, pageURL: next) where seen.insert(entry.url.absoluteString).inserted {
+                    all.append((entry.title, entry.url))
+                }
+            } catch {
+                break
+            }
+        }
+        return all
     }
 
     /// 先跟「完整目录」，再试 69书吧把详情地址换成目录地址，最后才用详情页自己。

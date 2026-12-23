@@ -19,6 +19,7 @@ struct BookSearchView: View {
     @State private var addingID: String?
     @State private var status = ""
     @State private var errorText: String?
+    @State private var pendingDetail: BookDetailDraft?
     @FocusState private var focused: Bool
 
     private var needle: String {
@@ -76,6 +77,12 @@ struct BookSearchView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(errorText ?? "")
+        }
+        .sheet(item: $pendingDetail) { draft in
+            BookDetailSheet(draft: draft, catalog: searchCatalog(for: draft.sourceID)) {
+                pendingDetail = nil
+                Task { await open(draft) }
+            }
         }
         .onAppear {
             history = BookSearchHistory.load()
@@ -455,7 +462,21 @@ struct BookSearchView: View {
 
     private func resultRow(_ row: SearchRow) -> some View {
         Button {
-            Task { await open(row) }
+            if row.shelfBookID != nil {
+                Task { await open(row) }
+            } else {
+                pendingDetail = BookDetailDraft(
+                    title: row.title,
+                    author: row.author,
+                    summary: row.summary,
+                    category: "",
+                    status: "",
+                    coverURL: row.coverURL,
+                    bookID: row.remoteBookID,
+                    sourceID: row.sourceID ?? "",
+                    latestChapter: ""
+                )
+            }
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 if let shelfID = row.shelfBookID, let book = books.first(where: { $0.id == shelfID }) {
@@ -580,6 +601,29 @@ struct BookSearchView: View {
         }
         .padding(.horizontal, 28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func searchCatalog(for sourceID: String) -> (any IncrementalBookCatalog)? {
+        let sources = BookSourceLibrary.switchable(records: sourceRecords)
+        guard let source = sources.first(where: { $0.id == sourceID }) else { return nil }
+        return BookSourceLibrary.catalog(for: source) as? any IncrementalBookCatalog
+    }
+
+    private func open(_ draft: BookDetailDraft) async {
+        await open(
+            SearchRow(
+                id: draft.bookID,
+                title: draft.title,
+                author: draft.author,
+                detail: "",
+                summary: draft.summary,
+                sourceName: nil,
+                shelfBookID: nil,
+                sourceID: draft.sourceID,
+                remoteBookID: draft.bookID,
+                coverURL: draft.coverURL
+            )
+        )
     }
 
     private func open(_ row: SearchRow) async {

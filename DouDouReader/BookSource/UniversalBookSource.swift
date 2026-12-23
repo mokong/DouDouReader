@@ -419,6 +419,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
     var detailRequestTemplate: String = ""
     /// 香色 `chapterList.requestInfo`。可含 `%@result` 或 `@js:`，空串表示沿用详情页地址。
     var tocRequestTemplate: String = ""
+    /// 目录下一页选择器（阅读 `nextTocUrl`，香色 `nextPageUrl`）。空串表示目录只有一页。
+    var nextTocURLSelector: String = ""
 
     nonisolated init(
         tocURLSelector: String = "",
@@ -430,7 +432,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         infoAuthorSelector: String = "",
         infoCoverSelector: String = "",
         detailRequestTemplate: String = "",
-        tocRequestTemplate: String = ""
+        tocRequestTemplate: String = "",
+        nextTocURLSelector: String = ""
     ) {
         self.tocURLSelector = tocURLSelector
         self.listSelector = listSelector
@@ -442,12 +445,13 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         self.infoCoverSelector = infoCoverSelector
         self.detailRequestTemplate = detailRequestTemplate
         self.tocRequestTemplate = tocRequestTemplate
+        self.nextTocURLSelector = nextTocURLSelector
     }
 
     private enum CodingKeys: String, CodingKey {
         case tocURLSelector, listSelector, nameSelector, urlSelector, startAtFirstChapter
         case infoNameSelector, infoAuthorSelector, infoCoverSelector
-        case detailRequestTemplate, tocRequestTemplate
+        case detailRequestTemplate, tocRequestTemplate, nextTocURLSelector
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -462,6 +466,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         infoCoverSelector = try container.decodeIfPresent(String.self, forKey: .infoCoverSelector) ?? ""
         detailRequestTemplate = try container.decodeIfPresent(String.self, forKey: .detailRequestTemplate) ?? ""
         tocRequestTemplate = try container.decodeIfPresent(String.self, forKey: .tocRequestTemplate) ?? ""
+        nextTocURLSelector = try container.decodeIfPresent(String.self, forKey: .nextTocURLSelector) ?? ""
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -476,6 +481,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         try container.encode(infoCoverSelector, forKey: .infoCoverSelector)
         try container.encode(detailRequestTemplate, forKey: .detailRequestTemplate)
         try container.encode(tocRequestTemplate, forKey: .tocRequestTemplate)
+        try container.encode(nextTocURLSelector, forKey: .nextTocURLSelector)
     }
 }
 
