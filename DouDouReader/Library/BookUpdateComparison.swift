@@ -134,4 +134,31 @@ nonisolated enum ChapterMatching {
 
         return nil
     }
+
+    /// 换源落点：章名对得上，或章号相同且核心标题不冲突。只有章号相同不够。
+    static func confidentMatch(wantedTitle: String, in candidates: [String]) -> Int? {
+        guard !candidates.isEmpty else { return nil }
+        let wantedNorm = BookIdentity.normalize(wantedTitle)
+        if let exact = candidates.firstIndex(where: { BookIdentity.normalize($0) == wantedNorm }) {
+            return exact
+        }
+        let wantedNum = extractChapterNumber(wantedTitle)
+        let wantedCore = cleanCore(wantedTitle)
+        if let wantedNum {
+            for (idx, candidate) in candidates.enumerated() {
+                guard extractChapterNumber(candidate) == wantedNum else { continue }
+                let candidateCore = cleanCore(candidate)
+                if wantedCore.isEmpty || candidateCore.isEmpty || candidateCore == wantedCore
+                    || candidateCore.contains(wantedCore) || wantedCore.contains(candidateCore) {
+                    return idx
+                }
+            }
+        }
+        if wantedCore.count >= 2 {
+            if let idx = candidates.firstIndex(where: { cleanCore($0) == wantedCore }) {
+                return idx
+            }
+        }
+        return nil
+    }
 }

@@ -114,7 +114,7 @@ nonisolated enum BookSearch {
             for book in batch.books {
                 let remoteID = book.id.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !bookID.isEmpty, remoteID == bookID { continue }
-                guard BookIdentity.same(
+                guard BookIdentity.sameForSwitch(
                     title: title,
                     author: author,
                     otherTitle: book.title,
@@ -132,6 +132,22 @@ nonisolated enum BookSearch {
             }
         }
         return hits
+    }
+
+    /// 最新章号更大的排前面；章号相同或都没有时，先返回的排前面。
+    static func rankSwitchHits(
+        _ hits: [SourceSwitchHit],
+        latest: [String: String],
+        arrival: [String: Int]
+    ) -> [SourceSwitchHit] {
+        hits.sorted { left, right in
+            let leftTitle = latest[left.id] ?? left.book.latestChapter
+            let rightTitle = latest[right.id] ?? right.book.latestChapter
+            let leftNumber = ChapterMatching.extractChapterNumber(leftTitle) ?? -1
+            let rightNumber = ChapterMatching.extractChapterNumber(rightTitle) ?? -1
+            if leftNumber != rightNumber { return leftNumber > rightNumber }
+            return (arrival[left.id] ?? Int.max) < (arrival[right.id] ?? Int.max)
+        }
     }
 
     /// 还在搜、已经有书、或者失败的源留在切换条上。搜完但一本都没有的源不占位置。

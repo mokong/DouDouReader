@@ -1,12 +1,14 @@
 import SwiftData
 import SwiftUI
 
-/// 按当前书名和作者，在其他已启用书源里找同一本书。
+/// 按当前书名和作者，在其他已启用书源里找同一本书。当前书源留在列表顶部，方便对照最新章。
 struct SourceSwitchSheet: View {
     var bookTitle: String
     var author: String
     var currentSourceID: String
     var currentBookID: String
+    var currentSourceName: String
+    var currentLatestChapter: String
     var onSelect: (SwitchableSource, CatalogBook) async -> String?
 
     @Query(sort: \SourceRecord.addedAt) private var sourceRecords: [SourceRecord]
@@ -20,34 +22,54 @@ struct SourceSwitchSheet: View {
     @State private var fetchedChapters: [String: String] = [:]
     @State private var failedChapterIDs: Set<String> = []
     @State private var loadingChapterIDs: Set<String> = []
+    @State private var arrival: [String: Int] = [:]
     @State private var catalogGeneration = 0
     @State private var catalogGate = SwitchCatalogGate()
     @State private var catalogTasks: [Task<Void, Never>] = []
 
     private var hits: [SourceSwitchHit] {
-        BookSearch.switchHits(
-            title: bookTitle,
-            author: author,
-            excludingSourceID: currentSourceID,
-            excludingBookID: currentBookID,
-            batches: batches
+        BookSearch.rankSwitchHits(
+            BookSearch.switchHits(
+                title: bookTitle,
+                author: author,
+                excludingSourceID: currentSourceID,
+                excludingBookID: currentBookID,
+                batches: batches
+            ),
+            latest: fetchedChapters,
+            arrival: arrival
         )
     }
 
-    private var failedCount: Int {
-        batches.reduce(into: 0) { count, batch in
-            if case .failed = batch.phase { count += 1 }
+    private var pendingSources: [SourceSearchBatch] {
+        batches.filter(\.isSearching)
+    }
+
+    private var failedSources: [SourceSearchBatch] {
+        batches.filter {
+            if case .failed = $0.phase { return true }
+            return false
         }
     }
 
     var body: some View {
         NavigationStack {
             List {
+                Section("当前书源") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(currentLatestChapter.isEmpty ? "还没有最新章节" : currentLatestChapter)
+                            .font(.body)
+                        Text(currentSourceName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("当前书源 \(currentSourceName)，\(currentLatestChapter)")
+                }
                 Section {
                     if sources.isEmpty && !searching {
                         Text("没有其他可用书源")
                             .foregroundStyle(.secondary)
-                    } else if hits.isEmpty && !searching {
+                    } else if hits.isEmpty && !searching && pendingSources.isEmpty {
                         Text("其他书源没有这本书")
                             .foregroundStyle(.secondary)
                     } else {
@@ -57,6 +79,32 @@ struct SourceSwitchSheet: View {
                     }
                 } header: {
                     Text(header)
+                }
+                if !pendingSources.isEmpty {
+                    Section("正在查找") {
+                        ForEach(pendingSources) { batch in
+                            HStack {
+                                Text(batch.sourceName)
+                                Spacer()
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                if !failedSources.isEmpty {
+                    Section("没有连上") {
+                        ForEach(failedSources) { batch in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(batch.sourceName)
+                                if case .failed(let reason) = batch.phase {
+                                    Text(reason)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("换源")
@@ -75,6 +123,9 @@ struct SourceSwitchSheet: View {
             catalogTasks.removeAll()
         }
         .onChange(of: hits.map(\.id)) { _, _ in
+            for hit in hits where arrival[hit.id] == nil {
+                arrival[hit.id] = arrival.count
+            }
             loadLatestChapters()
         }
     }
@@ -104,13 +155,6 @@ struct SourceSwitchSheet: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .background(.bar)
-        } else if failedCount > 0 {
-            Text("\(failedCount) 个书源没有连上")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background(.bar)
         }
     }
 

@@ -353,6 +353,7 @@ enum BookSourceParser {
             tocRule.nextTocURLSelector = (chapterAction["nextPageUrl"] as? String)
                 ?? (chapterAction["nextTocUrl"] as? String)
                 ?? ""
+            tocRule.tocPageSize = pageSize(in: chapterAction)
         }
 
         // 正文规则 chapterContent

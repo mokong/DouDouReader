@@ -3,7 +3,12 @@ import JavaScriptCore
 
 /// 支持阅读 3.0 与香色闺阁规则中的 @js: 动态执行与解密
 nonisolated enum RuleJSEvaluator {
-    static func evaluate(script: String, input: [String], baseURL: String = "") -> [String] {
+    static func evaluate(
+        script: String,
+        input: [String],
+        baseURL: String = "",
+        params: XiangSeRequestParams = XiangSeRequestParams()
+    ) -> [String] {
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return input }
         guard let context = JSContext() else {
@@ -33,7 +38,7 @@ nonisolated enum RuleJSEvaluator {
         context.setObject(joined, forKeyedSubscript: "result" as NSString)
         context.setObject(input, forKeyedSubscript: "results" as NSString)
         context.setObject(baseURL, forKeyedSubscript: "baseUrl" as NSString)
-        RuleJSEvaluator.installNativeTool(into: context)
+        RuleJSEvaluator.installNativeTool(into: context, params: params.scriptObject)
 
         var jsCode = trimmed
         if !jsCode.contains("return ") && !jsCode.hasPrefix("(function") {
@@ -50,8 +55,9 @@ nonisolated enum RuleJSEvaluator {
         if output.isArray {
             if let arr = output.toArray() {
                 let strings = arr.compactMap { item -> String? in
+                    if item is [String: Any] || item is [Any] { return nil }
                     let s = "\(item)".trimmingCharacters(in: .whitespacesAndNewlines)
-                    return s.isEmpty ? nil : s
+                    return s.isEmpty || s == "[object Object]" ? nil : s
                 }
                 if !strings.isEmpty { return strings }
             }
@@ -96,18 +102,8 @@ nonisolated enum RuleJSEvaluator {
             "sourceUrl": params.sourceURL,
             "httpHeaders": params.headers
         ]
-        let jsParams: [String: Any] = [
-            "keyWord": params.keyWord,
-            "keyword": params.keyWord,
-            "pageIndex": params.pageIndex,
-            "pageSize": params.pageSize,
-            "filter": params.filter,
-            "filters": params.filters,
-            "result": params.result,
-            "offset": params.offset
-        ]
         context.setObject(config, forKeyedSubscript: "config" as NSString)
-        RuleJSEvaluator.installNativeTool(into: context, params: jsParams)
+        RuleJSEvaluator.installNativeTool(into: context, params: params.scriptObject)
         context.setObject(params.result, forKeyedSubscript: "result" as NSString)
         context.setObject(params.sourceURL, forKeyedSubscript: "baseUrl" as NSString)
         context.setObject(host, forKeyedSubscript: "host" as NSString)
@@ -137,6 +133,36 @@ nonisolated enum RuleJSEvaluator {
     private static let returnRegex: NSRegularExpression? = {
         try? NSRegularExpression(pattern: #"return\s*['"]([^'"]*)['"]"#)
     }()
+
+    /// 执行目录脚本，保留数组或对象，供纯 `@js:` 章节列表使用。
+    static func evaluateValue(
+        script: String,
+        input: String,
+        baseURL: String,
+        params: XiangSeRequestParams
+    ) -> Any? {
+        let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let context = JSContext() else { return nil }
+        context.setObject(input, forKeyedSubscript: "result" as NSString)
+        context.setObject([input], forKeyedSubscript: "results" as NSString)
+        context.setObject(baseURL, forKeyedSubscript: "baseUrl" as NSString)
+        RuleJSEvaluator.installNativeTool(into: context, params: params.scriptObject)
+        var jsCode = trimmed
+        if !jsCode.contains("return") && !jsCode.hasPrefix("(function") {
+            jsCode = "return (" + jsCode + ");"
+        }
+        let wrapped = "(function(result, results, baseUrl) { " + jsCode + " })(result, results, baseUrl);"
+        guard let output = context.evaluateScript(wrapped), !output.isUndefined, !output.isNull else {
+            return nil
+        }
+        if output.isArray { return output.toArray() }
+        if output.isObject, let dict = output.toDictionary() {
+            var mapped: [String: Any] = [:]
+            for (key, value) in dict { mapped["\(key)"] = value }
+            return mapped
+        }
+        return output.toString()
+    }
 
     static func extractJSLiteral(_ js: String) -> String? {
         if let regex = returnRegex,
@@ -517,11 +543,18 @@ nonisolated enum HTMLMiniParser {
 
     /// 从 HTML 根节点执行单条规则，返回提取到的所有文本或属性字符串。
     /// 逗号和 `||` 表示多条候选规则，按书写顺序合并。
-    static func queryStrings(root: HTMLNode, rule: String) -> [String] {
+    static func queryStrings(
+        root: HTMLNode,
+        rule: String,
+        baseURL: String = "",
+        params: XiangSeRequestParams = XiangSeRequestParams()
+    ) -> [String] {
         // Legado 语义：顶层 || 是回退，依次执行首个有结果的分组胜出；, 才做合并。
-        let groups = splitTopLevel(rule, sep: "||")
+        // `选择器||@js:` 是先取值再交给脚本，不是两条互斥规则。
+        let scripted = rule.contains("@js:")
+        let groups = scripted ? [rule] : splitTopLevel(rule, sep: "||")
         for group in groups {
-            let result = queryStringsGroup(root: root, rule: group)
+            let result = queryStringsGroup(root: root, rule: group, baseURL: baseURL, params: params)
             if !result.isEmpty {
                 return result
             }
@@ -530,22 +563,29 @@ nonisolated enum HTMLMiniParser {
     }
 
     /// 单个回退分组内部：按 , 合并所有命中。
-    private static func queryStringsGroup(root: HTMLNode, rule: String) -> [String] {
+    private static func queryStringsGroup(
+        root: HTMLNode,
+        rule: String,
+        baseURL: String,
+        params: XiangSeRequestParams
+    ) -> [String] {
         let alternatives = splitTopLevel(rule, sep: ",")
         if alternatives.count > 1 {
             var merged: [String] = []
             for alternative in alternatives {
-                merged.append(contentsOf: queryStringsGroup(root: root, rule: alternative))
+                merged.append(contentsOf: queryStringsGroup(root: root, rule: alternative, baseURL: baseURL, params: params))
             }
             return merged
         }
 
         let (cleanRule, targetAttr, regexReplace, jsSnippet) = parseRuleSyntax(rule)
         var results: [String] = []
+        // `href` / `text` 会解析成空选择器加属性。只有既没有选择器也没有属性时，才是纯 @js:。
+        let extractsValue = !cleanRule.isEmpty || targetAttr != nil
 
-        if cleanRule.isEmpty, let jsSnippet {
+        if !extractsValue, let jsSnippet {
             // 纯 @js: 规则：直接在 JSContext 中运行计算返回值
-            results = RuleJSEvaluator.evaluate(script: jsSnippet, input: [], baseURL: "")
+            results = RuleJSEvaluator.evaluate(script: jsSnippet, input: [], baseURL: baseURL, params: params)
         } else {
             let nodes = selectNodes(root: root, selector: cleanRule)
             for node in nodes {
@@ -567,8 +607,8 @@ nonisolated enum HTMLMiniParser {
         }
 
         // 后缀 @js: 动态脚本：将前面提取的内容作为 result / results 传给 JS 做二次变形或解密
-        if let jsSnippet, !cleanRule.isEmpty {
-            results = RuleJSEvaluator.evaluate(script: jsSnippet, input: results, baseURL: "")
+        if let jsSnippet, extractsValue {
+            results = RuleJSEvaluator.evaluate(script: jsSnippet, input: results, baseURL: baseURL, params: params)
         }
 
         return results.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

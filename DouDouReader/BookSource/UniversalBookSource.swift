@@ -421,6 +421,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
     var tocRequestTemplate: String = ""
     /// 目录下一页选择器（阅读 `nextTocUrl`，香色 `nextPageUrl`）。空串表示目录只有一页。
     var nextTocURLSelector: String = ""
+    /// 香色 `chapterList.moreKeys.pageSize`。目录请求带页码时用于 `%@offset`。0 表示按 20 估算。
+    var tocPageSize: Int = 0
 
     nonisolated init(
         tocURLSelector: String = "",
@@ -433,7 +435,8 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         infoCoverSelector: String = "",
         detailRequestTemplate: String = "",
         tocRequestTemplate: String = "",
-        nextTocURLSelector: String = ""
+        nextTocURLSelector: String = "",
+        tocPageSize: Int = 0
     ) {
         self.tocURLSelector = tocURLSelector
         self.listSelector = listSelector
@@ -446,12 +449,13 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         self.detailRequestTemplate = detailRequestTemplate
         self.tocRequestTemplate = tocRequestTemplate
         self.nextTocURLSelector = nextTocURLSelector
+        self.tocPageSize = tocPageSize
     }
 
     private enum CodingKeys: String, CodingKey {
         case tocURLSelector, listSelector, nameSelector, urlSelector, startAtFirstChapter
         case infoNameSelector, infoAuthorSelector, infoCoverSelector
-        case detailRequestTemplate, tocRequestTemplate, nextTocURLSelector
+        case detailRequestTemplate, tocRequestTemplate, nextTocURLSelector, tocPageSize
     }
 
     nonisolated init(from decoder: Decoder) throws {
@@ -467,6 +471,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         detailRequestTemplate = try container.decodeIfPresent(String.self, forKey: .detailRequestTemplate) ?? ""
         tocRequestTemplate = try container.decodeIfPresent(String.self, forKey: .tocRequestTemplate) ?? ""
         nextTocURLSelector = try container.decodeIfPresent(String.self, forKey: .nextTocURLSelector) ?? ""
+        tocPageSize = try container.decodeIfPresent(Int.self, forKey: .tocPageSize) ?? 0
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -482,6 +487,7 @@ nonisolated struct SourceTocRule: Codable, Sendable, Equatable {
         try container.encode(detailRequestTemplate, forKey: .detailRequestTemplate)
         try container.encode(tocRequestTemplate, forKey: .tocRequestTemplate)
         try container.encode(nextTocURLSelector, forKey: .nextTocURLSelector)
+        try container.encode(tocPageSize, forKey: .tocPageSize)
     }
 }
 

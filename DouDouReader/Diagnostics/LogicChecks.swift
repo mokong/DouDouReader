@@ -63,6 +63,7 @@ enum LogicChecks {
         checkBookCoverAndXiangSeEnhancements(&errors)
         checkXiangSeRuntime(&errors)
         checkXiangSeFollowups(&errors)
+        checkReadingPageCatalogAndSwitch(&errors)
         if BookLibrary.hash("豆豆").count != 64 {
             errors.append("内容哈希长度不对")
         }
@@ -1639,6 +1640,7 @@ enum LogicChecks {
                     toc.removeValue(forKey: "detailRequestTemplate")
                     toc.removeValue(forKey: "tocRequestTemplate")
                     toc.removeValue(forKey: "nextTocURLSelector")
+                    toc.removeValue(forKey: "tocPageSize")
                     object["tocRule"] = toc
                 }
                 if var content = object["contentRule"] as? [String: Any] {
@@ -1658,7 +1660,7 @@ enum LogicChecks {
                 if !decoded.tocRule.detailRequestTemplate.isEmpty || !decoded.contentRule.nextContentURLSelector.isEmpty {
                     errors.append("旧正文/详情规则缺新字段时未回退默认值")
                 }
-                if !decoded.httpHeaders.isEmpty || !decoded.tocRule.tocRequestTemplate.isEmpty || !decoded.contentRule.contentRequestTemplate.isEmpty || !decoded.tocRule.nextTocURLSelector.isEmpty {
+                if !decoded.httpHeaders.isEmpty || !decoded.tocRule.tocRequestTemplate.isEmpty || !decoded.contentRule.contentRequestTemplate.isEmpty || !decoded.tocRule.nextTocURLSelector.isEmpty || decoded.tocRule.tocPageSize != 0 {
                     errors.append("旧书源缺请求头或目录/正文模板时未回退默认值")
                 }
                 if !decoded.contentRule.replaceRules.isEmpty {
@@ -3873,6 +3875,205 @@ enum LogicChecks {
             }
             if result.empty != .empty {
                 errors.append("空结果书源探测未判定为空: \(result.empty)")
+            }
+        }
+    }
+
+    /// 阅读页目录刷新、queryInfo、脚本目录、JSON 倒序、页码目录，以及换源排序。
+    private static func checkReadingPageCatalogAndSwitch(_ errors: inout [String]) {
+        let hrefDOM = HTMLMiniParser.parse(#"<div><a href="/c/1.html">第一章</a></div>"#)
+        let hrefNode = HTMLMiniParser.queryNodes(root: hrefDOM, rule: "//a").first ?? hrefDOM
+        var hrefParams = XiangSeRequestParams()
+        hrefParams.queryInfo = ["detailUrl": "https://query.test/book/1"]
+        let scriptedHref = HTMLMiniParser.queryStrings(
+            root: hrefNode,
+            rule: "href||@js: return params.queryInfo.detailUrl + result;",
+            baseURL: "https://query.test/book/1",
+            params: hrefParams
+        ).first
+        if scriptedHref != "https://query.test/book/1/c/1.html" {
+            errors.append("href 后缀脚本没有拼上详情地址: \(scriptedHref ?? "nil")")
+        }
+
+        let old = [
+            RemoteChapterRef(title: "第一章", url: "https://a.test/1"),
+            RemoteChapterRef(title: "第二章", url: "https://a.test/2")
+        ]
+        let appended = old + [RemoteChapterRef(title: "第三章", url: "https://a.test/3")]
+        if RemoteChapterList.alignedRefresh(old: old, new: appended)?.map(\.title) != ["第一章", "第二章", "第三章"] {
+            errors.append("目录刷新没有接上新增章节")
+        }
+        let reordered = [
+            RemoteChapterRef(title: "第二章", url: "https://a.test/2"),
+            RemoteChapterRef(title: "第三章", url: "https://a.test/3"),
+            RemoteChapterRef(title: "第一章", url: "https://a.test/1")
+        ]
+        if RemoteChapterList.alignedRefresh(old: old, new: reordered) != nil {
+            errors.append("目录顺序变化时不应直接沿用旧下标")
+        }
+        if !BookIdentity.sameForSwitch(title: "三体", author: "刘慈欣", otherTitle: "三体全集", otherAuthor: "刘慈欣") {
+            errors.append("换源应当认得出带后缀的同一本书")
+        }
+        if ChapterMatching.confidentMatch(wantedTitle: "第2章 华山论剑", in: ["第1章 决战", "第2章 华山论剑"]) != 1 {
+            errors.append("换源落点没有对上当前章")
+        }
+        if ChapterMatching.confidentMatch(wantedTitle: "第2章 华山论剑", in: ["第2章 完全不同的标题"]) != nil {
+            errors.append("只有章号相同不应当换源落点")
+        }
+        let ranked = BookSearch.rankSwitchHits(
+            [
+                SourceSwitchHit(sourceID: "slow", sourceName: "慢", book: CatalogBook(id: "1", title: "三体", author: "刘慈欣", summary: "", latestChapter: "第3章")),
+                SourceSwitchHit(sourceID: "new", sourceName: "新", book: CatalogBook(id: "2", title: "三体", author: "刘慈欣", summary: "", latestChapter: "第9章"))
+            ],
+            latest: [:],
+            arrival: ["slow": 0, "new": 1]
+        )
+        if ranked.first?.sourceID != "new" {
+            errors.append("换源没有把更新的章节排在前面")
+        }
+
+        let queryJSON = """
+        {
+          "sourceName": "上下文目录",
+          "sourceUrl": "https://query.test",
+          "searchBook": { "requestInfo": "/s?q=%@keyWord", "list": "//li", "bookName": "//a/text()" },
+          "bookDetail": { "bookName": "//h1/text()" },
+          "chapterList": {
+            "list": "//div[@id='list']/a",
+            "title": "text",
+            "url": "href||@js: return params.queryInfo.detailUrl + result;"
+          },
+          "chapterContent": { "content": "//div[@id='content']/text()" }
+        }
+        """
+        let scriptJSON = """
+        {
+          "sourceName": "脚本目录",
+          "sourceUrl": "https://script.test",
+          "searchBook": { "requestInfo": "/s?q=%@keyWord", "list": "//li", "bookName": "//a/text()" },
+          "bookDetail": { "bookName": "//h1/text()" },
+          "chapterList": {
+            "list": "@js: return [{title:'第一章', url:'/c/1.html'}, {title:'第二章', url:'/c/2.html'}];"
+          },
+          "chapterContent": { "content": "//div[@id='content']/text()" }
+        }
+        """
+        let jsonOrder = """
+        {
+          "sourceName": "倒序JSON",
+          "sourceUrl": "https://jsontoc.test",
+          "bookDetail": { "requestInfo": "https://jsontoc.test/book/1" },
+          "chapterList": { "list": "$.chapters", "title": "title", "url": "url" },
+          "chapterContent": { "content": "$.content" }
+        }
+        """
+        let pageJSON = """
+        {
+          "sourceName": "页码目录",
+          "sourceUrl": "https://pagetoc.test",
+          "bookDetail": { "bookName": "//h1/text()" },
+          "chapterList": {
+            "requestInfo": "https://pagetoc.test/toc/%@pageIndex",
+            "list": "//div[@id='list']/a",
+            "title": "text",
+            "url": "href"
+          },
+          "chapterContent": { "content": "//div[@id='content']/text()" }
+        }
+        """
+        let jsonNextJSON = """
+        {
+          "sourceName": "JSON下一页",
+          "sourceUrl": "https://jsonnext.test",
+          "bookDetail": { "requestInfo": "https://jsonnext.test/book/1" },
+          "chapterList": {
+            "list": "$.chapters",
+            "title": "title",
+            "url": "url",
+            "nextPageUrl": "$.next"
+          },
+          "chapterContent": { "content": "$.content" }
+        }
+        """
+
+        let querySource = (try? BookSourceParser.parse(text: queryJSON))?.first
+        let scriptSource = (try? BookSourceParser.parse(text: scriptJSON))?.first
+        let orderSource = (try? BookSourceParser.parse(text: jsonOrder))?.first
+        let pageSource = (try? BookSourceParser.parse(text: pageJSON))?.first
+        let jsonNextSource = (try? BookSourceParser.parse(text: jsonNextJSON))?.first
+        let fetched = finishAsync { () -> (queryURL: String, scriptTitles: [String], orderTitles: [String], pageTitles: [String], jsonNextTitles: [String]) in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [CatalogURLStub.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            guard let querySource, let scriptSource, let orderSource, let pageSource, let jsonNextSource else {
+                throw ProbeFailure(description: "阅读页目录源解析失败")
+            }
+            CatalogURLStub.setRoutes([
+                "/book/1": (200, Data("<html><body><h1>上下文</h1><div id=\"list\"><a href=\"/c/1.html\">第一章</a></div></body></html>".utf8)),
+                "/c/1.html": (200, Data("<div id=\"content\">一</div>".utf8))
+            ])
+            let queryCatalog = RuleBasedBookCatalog(recordID: "query", source: querySource, session: session)
+            let queryTOC = try await queryCatalog.fetchTOC(bookID: "https://query.test/book/1")
+
+            CatalogURLStub.setRoutes([
+                "/book/2": (200, Data("<html><body><h1>脚本</h1></body></html>".utf8)),
+                "/c/1.html": (200, Data("<div id=\"content\">一</div>".utf8)),
+                "/c/2.html": (200, Data("<div id=\"content\">二</div>".utf8))
+            ])
+            let scriptCatalog = RuleBasedBookCatalog(recordID: "script", source: scriptSource, session: session)
+            let scriptTOC = try await scriptCatalog.fetchTOC(bookID: "https://script.test/book/2")
+
+            let jsonBody = #"{"chapters":[{"title":"第二章","url":"/c/2"},{"title":"第一章","url":"/c/1"}]}"#
+            CatalogURLStub.setRoutes([
+                "/book/1": (200, Data(jsonBody.utf8)),
+                "/c/1": (200, Data(#"{"content":"一"}"#.utf8))
+            ])
+            let orderCatalog = RuleBasedBookCatalog(recordID: "order", source: orderSource, session: session)
+            let orderTOC = try await orderCatalog.fetchTOC(bookID: "https://jsontoc.test/book/1")
+
+            CatalogURLStub.setRoutes([
+                "/book/3": (200, Data("<html><body><h1>页码</h1></body></html>".utf8)),
+                "/toc/1": (200, Data("<div id=\"list\"><a href=\"/c/1.html\">第一章</a></div>".utf8)),
+                "/toc/2": (200, Data("<div id=\"list\"><a href=\"/c/2.html\">第二章</a></div>".utf8)),
+                "/toc/3": (200, Data("<div id=\"list\"></div>".utf8))
+            ])
+            let pageCatalog = RuleBasedBookCatalog(recordID: "page", source: pageSource, session: session)
+            let pageTOC = try await pageCatalog.fetchTOC(bookID: "https://pagetoc.test/book/3")
+
+            CatalogURLStub.setRoutes([
+                "/book/1": (200, Data(#"{"chapters":[{"title":"第一章","url":"/c/1"}],"next":"/toc/2"}"#.utf8)),
+                "/toc/2": (200, Data(#"{"chapters":[{"title":"第二章","url":"/c/2"}]}"#.utf8)),
+                "/c/1": (200, Data(#"{"content":"一"}"#.utf8))
+            ])
+            let jsonNextCatalog = RuleBasedBookCatalog(recordID: "jsonnext", source: jsonNextSource, session: session)
+            let jsonNextTOC = try await jsonNextCatalog.fetchTOC(bookID: "https://jsonnext.test/book/1")
+            return (
+                queryTOC.chapters.first?.url ?? "",
+                scriptTOC.chapters.map(\.title),
+                orderTOC.chapters.map(\.title),
+                pageTOC.chapters.map(\.title),
+                jsonNextTOC.chapters.map(\.title)
+            )
+        }
+        switch fetched {
+        case .failure(let error):
+            errors.append("阅读页目录规则失败 \(error)")
+        case .success(let result):
+            if result.queryURL != "https://query.test/book/1/c/1.html" {
+                errors.append("章节脚本没有用上 queryInfo.detailUrl: \(result.queryURL)")
+            }
+            if result.scriptTitles != ["第一章", "第二章"] {
+                errors.append("脚本目录没有列出章节: \(result.scriptTitles)")
+            }
+            if result.orderTitles != ["第一章", "第二章"] {
+                errors.append("JSON 倒序目录没有翻回正序: \(result.orderTitles)")
+            }
+            if result.pageTitles != ["第一章", "第二章"] {
+                errors.append("页码目录没有继续抓第 2 页: \(result.pageTitles)")
+            }
+            if result.jsonNextTitles != ["第一章", "第二章"] {
+                errors.append("JSON 目录没有跟着下一页: \(result.jsonNextTitles)")
             }
         }
     }

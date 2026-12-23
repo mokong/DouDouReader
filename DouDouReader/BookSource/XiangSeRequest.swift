@@ -11,8 +11,25 @@ nonisolated struct XiangSeRequestParams: Sendable {
     var sourceURL: String = ""
     var headers: [String: String] = [:]
     var gbk: Bool = false
+    /// 香色 `params.queryInfo`：详情地址、当前页、书名、作者、书号。
+    var queryInfo: [String: String] = [:]
 
     var offset: Int { max(pageIndex - 1, 0) * max(pageSize, 1) }
+
+    /// 脚本环境里的 `params`。`nativeTool` 由调用方再挂上。
+    var scriptObject: [String: Any] {
+        [
+            "keyWord": keyWord,
+            "keyword": keyWord,
+            "pageIndex": pageIndex,
+            "pageSize": pageSize,
+            "filter": filter,
+            "filters": filters,
+            "result": result,
+            "offset": offset,
+            "queryInfo": queryInfo
+        ]
+    }
 }
 
 /// `requestInfo` 求值后的请求。

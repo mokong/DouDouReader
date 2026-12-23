@@ -147,6 +147,19 @@ nonisolated enum BookIdentity {
         if leftAuthor.isEmpty || rightAuthor.isEmpty { return true }
         return leftAuthor == rightAuthor
     }
+
+    /// 换源时认同一本书：书名完全一致，或较短书名至少两个字且被另一方包含。作者规则与 `same` 相同。
+    static func sameForSwitch(title: String, author: String, otherTitle: String, otherAuthor: String) -> Bool {
+        if same(title: title, author: author, otherTitle: otherTitle, otherAuthor: otherAuthor) { return true }
+        let left = normalize(title)
+        let right = normalize(otherTitle)
+        guard left.count >= 2, right.count >= 2 else { return false }
+        guard left.contains(right) || right.contains(left) else { return false }
+        let leftAuthor = normalize(author)
+        let rightAuthor = normalize(otherAuthor)
+        if leftAuthor.isEmpty || rightAuthor.isEmpty { return true }
+        return leftAuthor == rightAuthor
+    }
 }
 
 /// 在线书已下载的章节。按目录下标保存，中间可以有空档。
@@ -411,6 +424,22 @@ nonisolated enum RemoteChapterList {
             options: .regularExpression
         ) != nil
     }
+
+    /// 阅读中刷新目录：旧章节仍停在原来的下标时，直接换成新目录。顺序变了就返回 nil，由调用方重排缓存。
+    static func alignedRefresh(old: [RemoteChapterRef], new: [RemoteChapterRef]) -> [RemoteChapterRef]? {
+        let previous = normalizedAscending(old)
+        let next = normalizedAscending(new)
+        guard !next.isEmpty else { return nil }
+        guard previous.count <= next.count else { return nil }
+        for index in previous.indices {
+            let left = previous[index]
+            let right = next[index]
+            let sameURL = !left.url.isEmpty && left.url == right.url
+            let sameTitle = BookIdentity.normalize(left.title) == BookIdentity.normalize(right.title)
+            if !sameURL && !sameTitle { return nil }
+        }
+        return next
+    }
 }
 
 enum BookLibrary {
@@ -581,6 +610,7 @@ enum BookLibrary {
         remoteSourceID: String,
         chapters: [RemoteChapterRef],
         openingBody: String,
+        openingIndex: Int? = nil,
         context: ModelContext
     ) throws {
         let previousTitle = book.currentChapterTitle
@@ -591,12 +621,19 @@ enum BookLibrary {
         }
         var merged = StoredChapters.remap(items, onto: chapters)
         let body = openingBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !body.isEmpty, let first = chapters.first {
-            let key = BookIdentity.normalize(first.title)
-            let index = chapters.indices.first(where: { BookIdentity.normalize(chapters[$0].title) == key }) ?? 0
+        if !body.isEmpty, !chapters.isEmpty {
+            let index: Int
+            if let openingIndex, chapters.indices.contains(openingIndex) {
+                index = openingIndex
+            } else if let first = chapters.first {
+                let key = BookIdentity.normalize(first.title)
+                index = chapters.indices.first(where: { BookIdentity.normalize(chapters[$0].title) == key }) ?? 0
+            } else {
+                index = 0
+            }
             if !merged.contains(where: { $0.index == index }) {
                 let title = chapters[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
-                merged.append(StoredChapter(index: index, title: title.isEmpty ? first.title : title, body: body))
+                merged.append(StoredChapter(index: index, title: title.isEmpty ? "章节" : title, body: body))
                 merged.sort { $0.index < $1.index }
             }
         }
@@ -618,7 +655,11 @@ enum BookLibrary {
         if book.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !named.isEmpty, named != "未知作者" {
             book.author = named
         }
-        if let match = merged.first(where: { BookIdentity.normalize($0.title) == BookIdentity.normalize(previousTitle) }) {
+        if let openingIndex, merged.contains(where: { $0.index == openingIndex }) {
+            book.chapterIndex = openingIndex
+            book.currentChapterTitle = chapters.indices.contains(openingIndex) ? chapters[openingIndex].title : previousTitle
+            book.utf16Offset = StoredChapters.offset(of: openingIndex, in: merged)
+        } else if let match = merged.first(where: { BookIdentity.normalize($0.title) == BookIdentity.normalize(previousTitle) }) {
             book.chapterIndex = match.index
             book.currentChapterTitle = match.title
             book.utf16Offset = StoredChapters.offset(of: match.index, in: merged)

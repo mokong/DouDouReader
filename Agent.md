@@ -126,3 +126,4 @@
 - [x] **任务 4**：在 `LogicChecks.swift` 补充多页章节拼接与死循环防护自检，并通过 `-selfTest`
 - [x] **香色运行时**：解析 `bookWorld` / `httpHeaders`，执行 JS/POST `requestInfo`，保留 `chapterList`/`chapterContent` 的 `%@result` 模板；发现页默认避开失效明文站点，书架与发现页可直接打开书源管理
 - [x] **香色后续**：导入后探测并停用空源；打开书籍前展示详情和目录；目录下一页拼接；`nativeTool` 解密；验证页走 WebView
+- [x] **阅读页目录与换源**：打开目录时刷新当前书源；目录脚本可读 `params.queryInfo`；页码目录继续拼接；换源保留当前书源并在当前章加载成功后才切换

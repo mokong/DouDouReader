@@ -141,6 +141,7 @@ struct ReaderScreen: View {
     @State private var remoteChapterTitles: [String] = []
     @State private var catalogStatus: String?
     @State private var catalogError: String?
+    @State private var catalogRefreshNote: String?
     @State private var catalogGeneration = 0
     @State private var catalogFailedIndex: Int?
     @State private var readerGeneration = 0
@@ -325,6 +326,7 @@ struct ReaderScreen: View {
                 loadedIndices: Set(engine.chapters.map(\.remoteIndex)),
                 status: catalogStatus,
                 errorMessage: catalogError,
+                refreshNote: catalogRefreshNote,
                 onJump: { index in
                     selectCatalogChapter(index, engine: engine)
                 },
@@ -336,6 +338,9 @@ struct ReaderScreen: View {
                     let title = catalogFailedIndex.flatMap { remoteChapterTitles.indices.contains($0) ? remoteChapterTitles[$0] : nil } ?? ""
                     showCatalog = false
                     presentSourceSwitch(preferring: title)
+                },
+                onRefresh: {
+                    Task { await refreshReadingCatalog(engine: engine, announceFailure: true) }
                 }
             )
             #if os(iOS) || os(visionOS)
@@ -347,6 +352,8 @@ struct ReaderScreen: View {
                 catalogError = nil
                 catalogStatus = nil
                 catalogFailedIndex = nil
+                catalogRefreshNote = nil
+                Task { await refreshReadingCatalog(engine: engine, announceFailure: false) }
             } else {
                 catalogGeneration += 1
             }
@@ -402,6 +409,8 @@ struct ReaderScreen: View {
                 author: book.author,
                 currentSourceID: book.remoteSourceID,
                 currentBookID: book.remoteBookID,
+                currentSourceName: currentSourceName ?? "当前书源",
+                currentLatestChapter: RemoteChapterList.normalizedAscending(RemoteChapterList.decode(book.remoteChapterList)).last?.title ?? "",
                 onSelect: { source, hit in
                     await switchSource(to: source, hit: hit)
                 }
@@ -602,7 +611,13 @@ struct ReaderScreen: View {
                     toggleNight()
                 }
                 barButton("设置", systemImage: "slider.horizontal.3") { showSettings = true }
-                barButton("缓存", systemImage: "arrow.down.circle") { showCache = true }
+                if canSwitchSource {
+                    barButton("换源", systemImage: "arrow.triangle.2.circlepath") {
+                        presentSourceSwitch(preferring: engine.currentChapter?.title ?? book.currentChapterTitle)
+                    }
+                } else {
+                    barButton("缓存", systemImage: "arrow.down.circle") { showCache = true }
+                }
                 moreMenu(engine)
             }
         }
@@ -947,6 +962,7 @@ struct ReaderScreen: View {
                 Button("换源") {
                     presentSourceSwitch(preferring: engine.currentChapter?.title ?? book.currentChapterTitle)
                 }
+                Button("缓存") { showCache = true }
             }
             Button(engine.isAutoReading ? "停止自动翻页" : "自动翻页") {
                 if engine.isAutoReading {
@@ -1347,6 +1363,47 @@ struct ReaderScreen: View {
         _ = await loadRemoteChapter(book.loadedChapterCount, into: engine, jumpAfter: false, generation: nil)
     }
 
+    /// 打开目录时向当前书源再拉一次。失败时继续用已经保存的目录。
+    private func refreshReadingCatalog(engine: ReaderEngine, announceFailure: Bool) async {
+        guard engine.remoteChapterCount > 0,
+              !book.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        catalogRefreshNote = "正在更新目录"
+        let oldList = RemoteChapterList.decode(book.remoteChapterList)
+        do {
+            let records = (try? modelContext.fetch(FetchDescriptor<SourceRecord>())) ?? []
+            guard let item = BookSourceLibrary.switchable(records: records).first(where: { $0.id == book.remoteSourceID }),
+                  let catalog = BookSourceLibrary.catalog(for: item) as? IncrementalBookCatalog else {
+                throw SourceError.unreachable
+            }
+            let toc = try await catalog.fetchTOC(bookID: book.remoteBookID)
+            guard showCatalog else { return }
+            if let aligned = RemoteChapterList.alignedRefresh(old: oldList, new: toc.chapters) {
+                book.remoteChapterList = RemoteChapterList.encode(aligned)
+                remoteChapterTitles = aligned.map(\.title)
+                engine.remoteChapterCount = aligned.count
+                try? modelContext.save()
+                let added = aligned.count - RemoteChapterList.normalizedAscending(oldList).count
+                catalogRefreshNote = added > 0 ? "目录已更新，新增 \(added) 章" : "目录已是最新"
+            } else {
+                let currentTitle = engine.currentChapter?.title ?? book.currentChapterTitle
+                let fresh = RemoteChapterList.normalizedAscending(toc.chapters)
+                var items = StoredChapters.load(fileName: book.fileName)
+                items = StoredChapters.remap(items, onto: fresh)
+                try? StoredChapters.save(fileName: book.fileName, chapters: items)
+                book.remoteChapterList = RemoteChapterList.encode(fresh)
+                book.loadedChapterCount = items.count
+                try? modelContext.save()
+                await reloadReader()
+                if let engine = self.engine {
+                    _ = await land(on: currentTitle, engine: engine)
+                }
+                catalogRefreshNote = "目录顺序有变化，已按新目录重排"
+            }
+        } catch {
+            catalogRefreshNote = announceFailure ? "目录更新失败，仍显示已保存的目录" : nil
+        }
+    }
+
     /// 读到目录末尾时，向书源重新拉一次目录：发现新章节就继续往下读，没有或失败则在末尾页提示重试/换源。
     private func refreshCatalogAndContinue(into engine: ReaderEngine) async {
         guard engine.remoteChapterCount > 0, !book.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1362,18 +1419,19 @@ struct ReaderScreen: View {
             }
             let toc = try await catalog.fetchTOC(bookID: book.remoteBookID)
             if Task.isCancelled { return }
-            let outcome = BookUpdateComparison.compare(local: oldList, remote: toc.chapters)
+            let fresh = RemoteChapterList.normalizedAscending(toc.chapters)
+            let outcome = BookUpdateComparison.compare(local: RemoteChapterList.normalizedAscending(oldList), remote: fresh)
             // 落库最新目录，刷新阅读器已知总章数。
-            book.remoteChapterList = RemoteChapterList.encode(toc.chapters)
-            remoteChapterTitles = toc.chapters.map(\.title)
-            engine.remoteChapterCount = toc.chapters.count
+            book.remoteChapterList = RemoteChapterList.encode(fresh)
+            remoteChapterTitles = fresh.map(\.title)
+            engine.remoteChapterCount = fresh.count
             try? modelContext.save()
             engine.catalogRefreshing = false
             engine.catalogRefreshFailed = false
             // 有新章节：从旧目录的下一章开始继续下载并跳进去读。
             if outcome.newChapterCount > 0 {
-                let nextRemote = oldList.count
-                if toc.chapters.indices.contains(nextRemote) {
+                let nextRemote = RemoteChapterList.normalizedAscending(oldList).count
+                if fresh.indices.contains(nextRemote) {
                     _ = await loadRemoteChapter(nextRemote, into: engine, jumpAfter: true, generation: nil)
                 }
             }
@@ -1586,14 +1644,45 @@ struct ReaderScreen: View {
             return
         }
         var batches: [SourceSearchBatch] = []
+        var arrival: [String: Int] = [:]
+        var firstHitAt: Date?
+        var searchDone = false
         let stream = BookSearch.updates(query: book.title, sources: sources)
-        for await batch in stream { batches.append(batch) }
-        let hits = BookSearch.switchHits(
-            title: book.title,
-            author: book.author,
-            excludingSourceID: book.remoteSourceID,
-            excludingBookID: book.remoteBookID,
-            batches: batches
+        let search = Task { @MainActor in
+            for await batch in stream {
+                guard !Task.isCancelled else { break }
+                batches.append(batch)
+                let hits = BookSearch.switchHits(
+                    title: book.title,
+                    author: book.author,
+                    excludingSourceID: book.remoteSourceID,
+                    excludingBookID: book.remoteBookID,
+                    batches: batches
+                )
+                for hit in hits where arrival[hit.id] == nil {
+                    arrival[hit.id] = arrival.count
+                }
+                if !hits.isEmpty, firstHitAt == nil {
+                    firstHitAt = Date()
+                }
+            }
+            searchDone = true
+        }
+        while !searchDone {
+            if let firstHitAt, Date().timeIntervalSince(firstHitAt) >= 1.2 { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        search.cancel()
+        let hits = BookSearch.rankSwitchHits(
+            BookSearch.switchHits(
+                title: book.title,
+                author: book.author,
+                excludingSourceID: book.remoteSourceID,
+                excludingBookID: book.remoteBookID,
+                batches: batches
+            ),
+            latest: [:],
+            arrival: arrival
         )
         guard let hit = hits.first,
               let source = sources.first(where: { $0.id == hit.sourceID }) else {
@@ -1623,23 +1712,34 @@ struct ReaderScreen: View {
         }
         let wanted = switchChapterTitle
         do {
-            let opening = try await catalog.fetchOpening(bookID: hit.id)
-            readerGeneration += 1
-            if !wanted.isEmpty {
-                book.currentChapterTitle = wanted
+            let toc = try await catalog.fetchTOC(bookID: hit.id)
+            let chapters = RemoteChapterList.normalizedAscending(toc.chapters)
+            guard !chapters.isEmpty else { return "这个书源没有目录" }
+            let index: Int
+            if wanted.isEmpty {
+                index = 0
+            } else if let matched = ChapterMatching.confidentMatch(wantedTitle: wanted, in: chapters.map(\.title)) {
+                index = matched
+            } else {
+                return "这个书源的目录里没有当前章节"
             }
+            let body = try await catalog.fetchChapterText(url: chapters[index].url)
+            guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return "这一章没有加载出来，仍留在原来的书源"
+            }
+            readerGeneration += 1
             let listedAuthor = hit.author.trimmingCharacters(in: .whitespacesAndNewlines)
             let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? listedAuthor : book.author
-            let resolvedCover = opening.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hit.coverURL : opening.coverURL
-            _ = try BookLibrary.importOnline(
-                text: opening.text,
-                suggestedTitle: book.title,
+            let resolvedCover = toc.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hit.coverURL : toc.coverURL
+            try BookLibrary.adoptSource(
+                book,
                 author: author,
+                coverURL: resolvedCover,
                 remoteBookID: hit.id,
                 remoteSourceID: source.id,
-                chapters: opening.chapters,
-                openingBody: opening.openingBody,
-                coverURL: resolvedCover,
+                chapters: chapters,
+                openingBody: body,
+                openingIndex: index,
                 context: modelContext
             )
             await reloadReader()
@@ -1647,16 +1747,14 @@ struct ReaderScreen: View {
                 showSourceSwitch = false
                 return nil
             }
-            if await land(on: wanted, engine: engine) {
-                showSourceSwitch = false
-                showCatalog = false
-                engine.showsChrome = false
-                return nil
-            }
-            return "已经换到这个书源，但这一章没有加载出来"
+            engine.jumpToRemote(index)
+            showSourceSwitch = false
+            showCatalog = false
+            engine.showsChrome = false
+            return nil
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? ""
-            return message.isEmpty ? "换源失败" : message
+            return message.isEmpty ? "换源失败，仍留在原来的书源" : message
         }
     }
 

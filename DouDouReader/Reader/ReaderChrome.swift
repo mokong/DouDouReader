@@ -552,9 +552,11 @@ struct CatalogSheet: View {
     var loadedIndices: Set<Int>
     var status: String?
     var errorMessage: String?
+    var refreshNote: String? = nil
     var onJump: (Int) -> Void
     var onRetry: () -> Void = {}
     var onSwitchSource: () -> Void = {}
+    var onRefresh: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     @State private var isAscending = true
@@ -618,6 +620,7 @@ struct CatalogSheet: View {
                 }
                 .onChange(of: loadedIndices) { _, _ in reloadAllRows() }
                 .onChange(of: engine.chapters.count) { _, _ in reloadAllRows() }
+                .onChange(of: remoteTitles) { _, _ in reloadAllRows() }
                 .toolbar {
                     #if os(iOS) || os(visionOS)
                     ToolbarItem(placement: .topBarLeading) {
@@ -643,6 +646,7 @@ struct CatalogSheet: View {
                                 Image(systemName: isAscending ? "arrow.down" : "arrow.up")
                             }
                             .accessibilityLabel(isAscending ? "倒序排列" : "正序排列")
+                            Button("刷新", action: onRefresh)
                         }
                     }
                     #else
@@ -659,6 +663,7 @@ struct CatalogSheet: View {
                             Button(isAscending ? "倒序" : "正序") {
                                 isAscending.toggle()
                             }
+                            Button("刷新", action: onRefresh)
                         }
                     }
                     #endif
@@ -678,6 +683,8 @@ struct CatalogSheet: View {
         HStack {
             if !searchText.isEmpty {
                 Text("匹配 \(displayedCount) 章（共 \(allRows.count) 章）")
+            } else if let refreshNote, !refreshNote.isEmpty {
+                Text(refreshNote)
             } else if !remoteTitles.isEmpty {
                 Text("共 \(allRows.count) 章 · 已缓存 \(loadedIndices.count) 章 · \(isAscending ? "正序" : "倒序")")
             } else {

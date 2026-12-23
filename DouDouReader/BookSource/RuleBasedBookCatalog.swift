@@ -171,23 +171,53 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         let detailHtml = decode(detailData, response: detailResponse)
         let detailRoot = HTMLMiniParser.parse(detailHtml)
 
+        var query = bookQuery(bookID: bookID, detailURL: bookURL.absoluteString, pageURL: bookURL.absoluteString)
         let titleRule = source.tocRule.infoNameSelector.isEmpty ? "//h1/text()" : source.tocRule.infoNameSelector
-        let title = HTMLMiniParser.queryStrings(root: detailRoot, rule: titleRule).first
+        let title = HTMLMiniParser.queryStrings(root: detailRoot, rule: titleRule, baseURL: bookURL.absoluteString, params: requestParams(result: bookID, queryInfo: query)).first
             ?? HTMLMiniParser.queryStrings(root: detailRoot, rule: "title").first
             ?? "未知书名"
         let authorRule = source.tocRule.infoAuthorSelector.isEmpty ? "//span[@class='author']/text()" : source.tocRule.infoAuthorSelector
-        let author = HTMLMiniParser.queryStrings(root: detailRoot, rule: authorRule).first ?? ""
+        let author = HTMLMiniParser.queryStrings(root: detailRoot, rule: authorRule, baseURL: bookURL.absoluteString, params: requestParams(result: bookID, queryInfo: query)).first ?? ""
+        query["bookName"] = title
+        query["title"] = title
+        query["author"] = author
         let coverURL = extractDetailCoverURL(from: detailRoot, baseURL: bookURL)
 
         var chapters: [(title: String, url: URL)] = []
         if source.tocRule.listSelector.hasPrefix("$"), let json = Self.jsonObject(from: detailHtml) {
-            chapters = loadChapterList(bookURL: bookURL, json: json)
+            let listed = loadChapterList(bookURL: bookURL, json: json).map { ($0.title, $0.url, Int?.none) }
+            let followed = await appendFollowingTOCPages(
+                firstRoot: nil,
+                firstText: detailHtml,
+                firstURL: bookURL,
+                listRule: source.tocRule.listSelector,
+                initial: listed,
+                query: query
+            )
+            chapters = await appendPagedTOC(
+                orderedChapters(followed),
+                bookURL: bookURL,
+                query: query,
+                firstText: detailHtml,
+                firstRoot: nil
+            )
         }
         if chapters.isEmpty {
-            chapters = try await loadChapterList(bookURL: bookURL, detailRoot: detailRoot)
+            chapters = try await loadChapterList(bookURL: bookURL, detailRoot: detailRoot, detailText: detailHtml, query: query)
         }
         guard !chapters.isEmpty else { throw SourceError.emptyBook }
         return PreparedBook(title: title, author: author, coverURL: coverURL, chapters: chapters)
+    }
+
+    private func bookQuery(bookID: String, detailURL: String, pageURL: String, title: String = "", author: String = "") -> [String: String] {
+        [
+            "bookId": bookID,
+            "detailUrl": detailURL,
+            "url": pageURL,
+            "bookName": title,
+            "title": title,
+            "author": author
+        ]
     }
 
     /// 搜索结果只给出纯书号时，用香色 bookDetail.requestInfo 拼装详情页地址；JS 模板对任意 bookID 都执行。
@@ -248,11 +278,12 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
     private func downloadChapter(_ url: URL, title: String = "") async throws -> String {
         let contentTemplate = source.contentRule.contentRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = bookQuery(bookID: url.absoluteString, detailURL: url.absoluteString, pageURL: url.absoluteString, title: title)
         let firstRequest: URLRequest
         if !contentTemplate.isEmpty {
-            firstRequest = try buildResolvedRequest(contentTemplate, params: requestParams(result: url.absoluteString))
+            firstRequest = try buildResolvedRequest(contentTemplate, params: requestParams(result: url.absoluteString, queryInfo: query))
         } else {
-            firstRequest = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString))
+            firstRequest = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString, queryInfo: query))
         }
         guard let firstURL = firstRequest.url else { throw SourceError.badURL }
         var currentURL = firstURL
@@ -265,7 +296,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             let page: ChapterPage
             do {
                 if fetched == 0 {
-                    page = try await fetchChapterPage(request: firstRequest)
+                    page = try await fetchChapterPage(request: firstRequest, pageURL: firstURL)
                 } else {
                     page = try await fetchChapterPage(url: currentURL)
                 }
@@ -305,11 +336,12 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     }
 
     private func fetchChapterPage(url: URL) async throws -> ChapterPage {
-        let request = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString))
-        return try await fetchChapterPage(request: request)
+        let query = bookQuery(bookID: url.absoluteString, detailURL: url.absoluteString, pageURL: url.absoluteString)
+        let request = try buildResolvedRequest(url.absoluteString, params: requestParams(result: url.absoluteString, queryInfo: query))
+        return try await fetchChapterPage(request: request, pageURL: url)
     }
 
-    private func fetchChapterPage(request: URLRequest) async throws -> ChapterPage {
+    private func fetchChapterPage(request: URLRequest, pageURL: URL? = nil) async throws -> ChapterPage {
         let data = try await loadData(request: request)
         let raw = decode(data.0, response: data.1)
         if let json = Self.jsonObject(from: raw) {
@@ -317,7 +349,8 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             if !body.isEmpty { return ChapterPage(root: nil, body: "", jsonBody: body) }
         }
         let root = HTMLMiniParser.parse(raw)
-        return ChapterPage(root: root, body: chapterRawText(from: root), jsonBody: nil)
+        let page = pageURL ?? request.url
+        return ChapterPage(root: root, body: chapterRawText(from: root, pageURL: page), jsonBody: nil)
     }
 
     /// 从 JSON 正文响应中按 contentRule.contentSelector（如 $.chapter.content）提取正文。
@@ -371,7 +404,13 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     private func extractNextContentPageURL(from root: HTMLNode, currentPageURL: URL, firstPageURL: URL) -> URL? {
         let rule = source.contentRule.nextContentURLSelector.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rule.isEmpty {
-            for candidate in HTMLMiniParser.queryStrings(root: root, rule: rule) {
+            let query = bookQuery(bookID: firstPageURL.absoluteString, detailURL: firstPageURL.absoluteString, pageURL: currentPageURL.absoluteString)
+            for candidate in HTMLMiniParser.queryStrings(
+                root: root,
+                rule: rule,
+                baseURL: currentPageURL.absoluteString,
+                params: requestParams(result: currentPageURL.absoluteString, queryInfo: query)
+            ) {
                 let text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty,
                       let url = resolveURL(text, relativeTo: currentPageURL.absoluteString) else { continue }
@@ -627,7 +666,9 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         page: Int = 1,
         keyWord: String = "",
         result: String = "",
-        filters: [String: String] = [:]
+        filters: [String: String] = [:],
+        queryInfo: [String: String] = [:],
+        pageSize: Int? = nil
     ) -> XiangSeRequestParams {
         var params = XiangSeRequestParams()
         params.keyWord = keyWord
@@ -635,11 +676,37 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         params.filters = filters
         params.filter = filters["filter"] ?? filters.values.first ?? ""
         params.result = result
-        params.pageSize = source.exploreRule.pageSize > 0 ? source.exploreRule.pageSize : 20
+        params.pageSize = pageSize ?? (source.exploreRule.pageSize > 0 ? source.exploreRule.pageSize : 20)
         params.sourceURL = source.sourceURL
         params.headers = source.httpHeaders
         params.gbk = source.rawJSON.lowercased().contains("gbk")
+        params.queryInfo = queryInfo
         return params
+    }
+
+    private var tocPageSize: Int {
+        source.tocRule.tocPageSize > 0 ? source.tocRule.tocPageSize : 20
+    }
+
+    private func tocParams(page: Int, bookURL: URL, query: [String: String]) -> XiangSeRequestParams {
+        var info = query
+        info["url"] = bookURL.absoluteString
+        info["detailUrl"] = query["detailUrl"] ?? bookURL.absoluteString
+        return requestParams(
+            page: page,
+            result: bookURL.absoluteString,
+            queryInfo: info,
+            pageSize: tocPageSize
+        )
+    }
+
+    private func tocTemplateUsesPages(_ template: String) -> Bool {
+        let text = template.lowercased()
+        return text.contains("%@pageindex")
+            || text.contains("%@page")
+            || text.contains("%@offset")
+            || text.contains("pageindex")
+            || text.contains("params.page")
     }
 
     private func makeDetailRequest(bookID: String) throws -> URLRequest {
@@ -647,11 +714,15 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         let template = source.tocRule.detailRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
         let looksLikeAddress = trimmed.contains("://") || trimmed.contains("/") || trimmed.contains("?")
         let scripted = template.hasPrefix("@js:") || template.hasPrefix("{") || template.contains("@js:")
+        let query = bookQuery(bookID: trimmed, detailURL: trimmed, pageURL: trimmed)
         if !template.isEmpty, !trimmed.isEmpty, scripted || !looksLikeAddress {
-            return try buildResolvedRequest(template, params: requestParams(result: trimmed))
+            return try buildResolvedRequest(template, params: requestParams(result: trimmed, queryInfo: query))
         }
         let url = try detailURL(bookID: trimmed)
-        return try buildResolvedRequest(url.absoluteString, params: requestParams(result: trimmed))
+        var resolved = query
+        resolved["detailUrl"] = url.absoluteString
+        resolved["url"] = url.absoluteString
+        return try buildResolvedRequest(url.absoluteString, params: requestParams(result: trimmed, queryInfo: resolved))
     }
 
     private func buildResolvedRequest(_ raw: String, params: XiangSeRequestParams) throws -> URLRequest {
@@ -867,24 +938,38 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         return nil
     }
 
-    private func loadChapterList(bookURL: URL, detailRoot: HTMLNode) async throws -> [(title: String, url: URL)] {
+    private func loadChapterList(
+        bookURL: URL,
+        detailRoot: HTMLNode,
+        detailText: String,
+        query: [String: String]
+    ) async throws -> [(title: String, url: URL)] {
         let listRule = source.tocRule.listSelector.isEmpty ? "//div[@class='chapters']//a" : source.tocRule.listSelector
         let tocTemplate = source.tocRule.tocRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tocTemplate.isEmpty {
             do {
-                let request = try buildResolvedRequest(tocTemplate, params: requestParams(result: bookURL.absoluteString))
+                let request = try buildResolvedRequest(tocTemplate, params: tocParams(page: 1, bookURL: bookURL, query: query))
                 let tocURL = request.url ?? bookURL
                 let (data, response) = try await loadData(request: request)
                 let text = decode(data, response: response)
-                if source.tocRule.listSelector.hasPrefix("$"), let json = Self.jsonObject(from: text) {
-                    let chapters = loadChapterList(bookURL: tocURL, json: json)
-                    if !chapters.isEmpty { return chapters }
-                }
-                let root = HTMLMiniParser.parse(text)
-                let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
-                let entries = chapterEntries(from: nodes, pageURL: tocURL)
-                if !entries.isEmpty {
-                    return await appendFollowingTOCPages(firstRoot: root, firstURL: tocURL, listRule: listRule, initial: entries)
+                let parsed = chapters(from: text, pageURL: tocURL, listRule: listRule, query: query)
+                if !parsed.entries.isEmpty {
+                    let followed = await appendFollowingTOCPages(
+                        firstRoot: parsed.root,
+                        firstText: text,
+                        firstURL: tocURL,
+                        listRule: listRule,
+                        initial: parsed.entries,
+                        query: query
+                    )
+                    let paged = await appendPagedTOC(
+                        orderedChapters(followed),
+                        bookURL: bookURL,
+                        query: query,
+                        firstText: text,
+                        firstRoot: parsed.root
+                    )
+                    if !paged.isEmpty { return paged }
                 }
             } catch {
                 // 目录专用请求失败时，继续走详情页和候选目录地址。
@@ -893,15 +978,19 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         var transport: Error?
         for candidate in catalogCandidates(bookURL: bookURL, detailRoot: detailRoot) {
             let root: HTMLNode
+            let text: String
             if candidate.absoluteString == bookURL.absoluteString {
                 root = detailRoot
+                text = detailText
             } else {
                 do {
-                    var request = URLRequest(url: candidate)
-                    request.timeoutInterval = 20
-                    applyBrowserHeaders(to: &request, baseURL: candidate)
+                    let request = try buildResolvedRequest(
+                        candidate.absoluteString,
+                        params: tocParams(page: 1, bookURL: bookURL, query: query)
+                    )
                     let (data, chapterResponse) = try await loadData(request: request)
-                    root = HTMLMiniParser.parse(decode(data, response: chapterResponse))
+                    text = decode(data, response: chapterResponse)
+                    root = HTMLMiniParser.parse(text)
                 } catch let error as SourceError {
                     if case .notFound = error { continue }
                     transport = error
@@ -911,51 +1000,235 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
                     continue
                 }
             }
-            // 父节点是 weak。必须在这棵树还活着时读 data-num 并排序。
-            let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
-            let entries = chapterEntries(from: nodes, pageURL: candidate)
-            if !entries.isEmpty {
-                return await appendFollowingTOCPages(firstRoot: root, firstURL: candidate, listRule: listRule, initial: entries)
+            // 父节点是 weak。必须在这棵树还活着时读 data-num，整份目录收齐后再排序。
+            let parsed = chapters(from: text, pageURL: candidate, listRule: listRule, query: query, root: root)
+            if !parsed.entries.isEmpty {
+                let followed = await appendFollowingTOCPages(
+                    firstRoot: parsed.root ?? root,
+                    firstText: text,
+                    firstURL: candidate,
+                    listRule: listRule,
+                    initial: parsed.entries,
+                    query: query
+                )
+                return await appendPagedTOC(
+                    orderedChapters(followed),
+                    bookURL: bookURL,
+                    query: query,
+                    firstText: text,
+                    firstRoot: parsed.root
+                )
             }
         }
         if let transport { throw transport }
         throw SourceError.emptyBook
     }
 
-    /// 按目录下一页选择器继续抓后续目录页，最多 20 页，并用已见地址防止回环。
+    /// 目录请求带页码时，按同一模板继续抓后续页，直到没有新章节。
+    private func appendPagedTOC(
+        _ initial: [(title: String, url: URL)],
+        bookURL: URL,
+        query: [String: String],
+        firstText: String,
+        firstRoot: HTMLNode?
+    ) async -> [(title: String, url: URL)] {
+        let template = source.tocRule.tocRequestTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tocTemplateUsesPages(template), source.tocRule.nextTocURLSelector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return initial
+        }
+        var all = initial
+        var seen = Set(initial.map { $0.url.absoluteString })
+        let listRule = source.tocRule.listSelector.isEmpty ? "//div[@class='chapters']//a" : source.tocRule.listSelector
+        for page in 2...40 {
+            do {
+                let request = try buildResolvedRequest(template, params: tocParams(page: page, bookURL: bookURL, query: query))
+                let pageURL = request.url ?? bookURL
+                let (data, response) = try await loadData(request: request)
+                let text = decode(data, response: response)
+                let parsed = chapters(from: text, pageURL: pageURL, listRule: listRule, query: query)
+                var added = 0
+                for entry in parsed.entries where seen.insert(entry.url.absoluteString).inserted {
+                    all.append((entry.title, entry.url))
+                    added += 1
+                }
+                if added == 0 { break }
+            } catch {
+                break
+            }
+        }
+        _ = firstText
+        _ = firstRoot
+        return orderedChapters(all.map { ($0.title, $0.url, nil) })
+    }
+
+    /// 按目录下一页选择器继续抓后续目录页，最多 40 页，并用已见地址防止回环。
     private func appendFollowingTOCPages(
-        firstRoot: HTMLNode,
+        firstRoot: HTMLNode?,
+        firstText: String,
         firstURL: URL,
         listRule: String,
-        initial: [(title: String, url: URL)]
-    ) async -> [(title: String, url: URL)] {
+        initial: [(title: String, url: URL, sort: Int?)],
+        query: [String: String]
+    ) async -> [(title: String, url: URL, sort: Int?)] {
         let selector = source.tocRule.nextTocURLSelector.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !selector.isEmpty else { return initial }
         var all = initial
         var seen = Set(initial.map { $0.url.absoluteString })
         var visited: Set<String> = [firstURL.absoluteString]
-        var root = firstRoot
         var pageURL = firstURL
-        for _ in 0..<20 {
-            guard let href = HTMLMiniParser.queryStrings(root: root, rule: selector).first,
-                  let next = resolveURL(href, relativeTo: pageURL.absoluteString),
+        var pageText = firstText
+        var root = firstRoot
+        for _ in 0..<40 {
+            guard let next = nextTOCPageURL(text: pageText, root: root, pageURL: pageURL, selector: selector, query: query),
                   visited.insert(next.absoluteString).inserted else { break }
             do {
-                var request = URLRequest(url: next)
-                request.timeoutInterval = 20
-                applyBrowserHeaders(to: &request, baseURL: next)
+                var info = query
+                info["url"] = next.absoluteString
+                let request = try buildResolvedRequest(next.absoluteString, params: requestParams(result: next.absoluteString, queryInfo: info))
                 let (data, response) = try await loadData(request: request)
-                root = HTMLMiniParser.parse(decode(data, response: response))
+                let text = decode(data, response: response)
+                let parsed = chapters(from: text, pageURL: next, listRule: listRule, query: query)
+                pageText = text
+                root = parsed.root
                 pageURL = next
-                let nodes = HTMLMiniParser.queryNodes(root: root, rule: listRule)
-                for entry in chapterEntries(from: nodes, pageURL: next) where seen.insert(entry.url.absoluteString).inserted {
-                    all.append((entry.title, entry.url))
+                var added = 0
+                for entry in parsed.entries where seen.insert(entry.url.absoluteString).inserted {
+                    all.append(entry)
+                    added += 1
                 }
+                if added == 0 { break }
             } catch {
                 break
             }
         }
         return all
+    }
+
+    /// 目录下一页可以是 HTML 选择器、JSON 路径或 `@js:`，结果都收成绝对地址。
+    private func nextTOCPageURL(
+        text: String,
+        root: HTMLNode?,
+        pageURL: URL,
+        selector: String,
+        query: [String: String]
+    ) -> URL? {
+        var info = query
+        info["url"] = pageURL.absoluteString
+        let params = requestParams(result: text, queryInfo: info, pageSize: tocPageSize)
+        let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pureScript = trimmed.hasPrefix("@js:") || trimmed.hasPrefix("||@js:")
+        if pureScript, let range = trimmed.range(of: "@js:") {
+            let script = String(trimmed[range.upperBound...])
+            guard let value = RuleJSEvaluator.evaluateValue(
+                script: script,
+                input: text,
+                baseURL: pageURL.absoluteString,
+                params: params
+            ) else { return nil }
+            let href: String
+            if let textValue = value as? String {
+                href = textValue
+            } else {
+                href = Self.stringFromJSONValue(value)
+            }
+            return resolveURL(href, relativeTo: pageURL.absoluteString)
+        }
+        if trimmed.hasPrefix("$"), let json = Self.jsonObject(from: text),
+           let value = navigateJSON(json, path: trimmed) {
+            return resolveURL(Self.stringFromJSONValue(value), relativeTo: pageURL.absoluteString)
+        }
+        let parsedRoot = root ?? HTMLMiniParser.parse(text)
+        guard let href = HTMLMiniParser.queryStrings(
+            root: parsedRoot,
+            rule: selector,
+            baseURL: pageURL.absoluteString,
+            params: requestParams(result: pageURL.absoluteString, queryInfo: info, pageSize: tocPageSize)
+        ).first else { return nil }
+        return resolveURL(href, relativeTo: pageURL.absoluteString)
+    }
+
+    private func chapters(
+        from text: String,
+        pageURL: URL,
+        listRule: String,
+        query: [String: String],
+        root: HTMLNode? = nil
+    ) -> (entries: [(title: String, url: URL, sort: Int?)], root: HTMLNode?) {
+        var info = query
+        info["url"] = pageURL.absoluteString
+        let params = requestParams(result: pageURL.absoluteString, queryInfo: info, pageSize: tocPageSize)
+        if listRule.contains("@js:"), let scripted = scriptedChapters(response: text, rule: listRule, pageURL: pageURL, params: params), !scripted.isEmpty {
+            return (scripted.map { ($0.title, $0.url, nil) }, root ?? HTMLMiniParser.parse(text))
+        }
+        if listRule.hasPrefix("$"), let json = Self.jsonObject(from: text) {
+            let entries = loadChapterList(bookURL: pageURL, json: json).map { ($0.title, $0.url, Int?.none) }
+            return (entries, nil)
+        }
+        let parsedRoot = root ?? HTMLMiniParser.parse(text)
+        let nodes = HTMLMiniParser.queryNodes(root: parsedRoot, rule: listRule)
+        var entries = rawChapterEntries(from: nodes, pageURL: pageURL, params: params)
+        if entries.isEmpty, listRule.contains("@js:"),
+           let scripted = scriptedChapters(response: text, rule: listRule, pageURL: pageURL, params: params) {
+            entries = scripted.map { ($0.title, $0.url, nil) }
+        }
+        return (entries, parsedRoot)
+    }
+
+    private func scriptedChapters(
+        response: String,
+        rule: String,
+        pageURL: URL,
+        params: XiangSeRequestParams
+    ) -> [(title: String, url: URL)]? {
+        guard let range = rule.range(of: "@js:") else { return nil }
+        let script = String(rule[range.upperBound...])
+        guard let value = RuleJSEvaluator.evaluateValue(script: script, input: response, baseURL: pageURL.absoluteString, params: params) else {
+            return nil
+        }
+        return chapters(fromScript: value, pageURL: pageURL)
+    }
+
+    private func chapters(fromScript value: Any, pageURL: URL) -> [(title: String, url: URL)] {
+        if let text = value as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let json = Self.jsonObject(from: trimmed) {
+                return chapters(fromScript: json, pageURL: pageURL)
+            }
+            return []
+        }
+        let array: [Any]
+        if let list = value as? [Any] {
+            array = list
+        } else if let dict = value as? [String: Any], let list = dict["list"] as? [Any] {
+            array = list
+        } else {
+            return []
+        }
+        var entries: [(title: String, url: URL)] = []
+        for item in array {
+            if let row = item as? [String: Any] {
+                let name = jsonString(in: row, selector: source.tocRule.nameSelector, fallbackKeys: ["title", "name", "chapterName"]) ?? ""
+                guard let href = jsonString(in: row, selector: source.tocRule.urlSelector, fallbackKeys: ["url", "href", "chapterUrl", "link"]),
+                      let chapterURL = resolveURL(href, relativeTo: pageURL.absoluteString) else { continue }
+                entries.append((name.isEmpty ? "章节" : name, chapterURL))
+            }
+        }
+        return entries
+    }
+
+    private func orderedChapters(_ entries: [(title: String, url: URL, sort: Int?)]) -> [(title: String, url: URL)] {
+        var ordered = entries
+        if ordered.contains(where: { $0.sort != nil }) {
+            ordered.sort { ($0.sort ?? Int.max) < ($1.sort ?? Int.max) }
+        }
+        var chapters = ordered.map { ($0.title, $0.url) }
+        if !ordered.contains(where: { $0.sort != nil }) {
+            chapters = normalizeAscending(chapters)
+        }
+        if source.tocRule.startAtFirstChapter {
+            return openingChapterOrder(chapters)
+        }
+        return chapters
     }
 
     /// 先跟「完整目录」，再试 69书吧把详情地址换成目录地址，最后才用详情页自己。
@@ -1020,16 +1293,24 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         }
     }
 
-    private func chapterEntries(from nodes: [HTMLNode], pageURL: URL) -> [(title: String, url: URL)] {
+    private func rawChapterEntries(
+        from nodes: [HTMLNode],
+        pageURL: URL,
+        params: XiangSeRequestParams
+    ) -> [(title: String, url: URL, sort: Int?)] {
         var entries: [(title: String, url: URL, sort: Int?)] = []
         for node in nodes {
             let chapTitle = HTMLMiniParser.queryStrings(
                 root: node,
-                rule: source.tocRule.nameSelector.isEmpty ? "text" : source.tocRule.nameSelector
+                rule: source.tocRule.nameSelector.isEmpty ? "text" : source.tocRule.nameSelector,
+                baseURL: pageURL.absoluteString,
+                params: params
             ).first ?? node.allText
             let chapHref = HTMLMiniParser.queryStrings(
                 root: node,
-                rule: source.tocRule.urlSelector.isEmpty ? "href" : source.tocRule.urlSelector
+                rule: source.tocRule.urlSelector.isEmpty ? "href" : source.tocRule.urlSelector,
+                baseURL: pageURL.absoluteString,
+                params: params
             ).first ?? node.get(attr: "href")
             guard let chapHref, let chapURL = resolveURL(chapHref, relativeTo: pageURL.absoluteString) else {
                 continue
@@ -1039,19 +1320,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             let sort = Int(node.parent?.get(attr: "data-num") ?? "")
             entries.append((cleanedTitle.isEmpty ? "章节" : cleanedTitle, chapURL, sort))
         }
-        // 目录页按更新倒序。有 data-num 时排回第一章在前。
-        if entries.contains(where: { $0.sort != nil }) {
-            entries.sort { ($0.sort ?? Int.max) < ($1.sort ?? Int.max) }
-        }
-        var ordered = entries.map { ($0.title, $0.url) }
-        // 没有 data-num 时，站点常把最新章放最前、第1章压在末尾；识别到第1章在末尾就整体翻正序。
-        if !entries.contains(where: { $0.sort != nil }) {
-            ordered = normalizeAscending(ordered)
-        }
-        if source.tocRule.startAtFirstChapter {
-            return openingChapterOrder(ordered)
-        }
-        return ordered
+        return entries
     }
 
     /// 站点目录可能按更新倒序（最新章在前、第1章在后）。
@@ -1110,14 +1379,21 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         url.path.range(of: #"/book/\d+\.htm$"#, options: .regularExpression) != nil
     }
 
-    private func chapterRawText(from root: HTMLNode) -> String {
+    private func chapterRawText(from root: HTMLNode, pageURL: URL?) -> String {
         let rule = source.contentRule.contentSelector
         if rule.contains("txtnav"),
            let nav = HTMLMiniParser.queryNodes(root: root, rule: ".txtnav").first {
             return readableText(nav)
         }
         let selector = rule.isEmpty ? "//div[@id='content']/text()" : rule
-        return HTMLMiniParser.queryStrings(root: root, rule: selector).joined(separator: "\n\n")
+        let page = pageURL?.absoluteString ?? ""
+        let query = bookQuery(bookID: page, detailURL: page, pageURL: page)
+        return HTMLMiniParser.queryStrings(
+            root: root,
+            rule: selector,
+            baseURL: page,
+            params: requestParams(result: page, queryInfo: query)
+        ).joined(separator: "\n\n")
     }
 
     /// 正文容器里的标题、作者栏和右侧广告不算正文。
