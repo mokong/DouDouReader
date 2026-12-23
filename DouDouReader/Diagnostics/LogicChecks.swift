@@ -1540,8 +1540,8 @@ enum LogicChecks {
 
         // 6. 测试预设书源规范与完整性
         let presets = PresetBookSources.all
-        if presets.count != 28 {
-            errors.append("预设书源数量不为 28: \(presets.count)")
+        if presets.count != 39 {
+            errors.append("预设书源数量不为 39: \(presets.count)")
         }
         let legadoPresets = presets.filter { $0.kind == .legado }
         let xiangsePresets = presets.filter { $0.kind == .xiangse }
@@ -1950,6 +1950,30 @@ enum LogicChecks {
             }
         } else {
             errors.append("切换列表缺少悠久小说网")
+        }
+
+        let maintained: [(String, String, String)] = [
+            ("preset-deqi", #"<div class="item"><div class="itemtxt"><h3><a href="/85/">神宠供应商</a></h3><p><a href="/21/">作者：轻泉流响</a></p></div></div>"#, "神宠供应商"),
+            ("preset-sudugu", #"<div class="item"><div class="itemtxt"><h3><a href="/14/">没钱修什么仙？</a></h3></div></div>"#, "没钱修什么仙？"),
+            ("preset-wanwx", #"<div class="col-md-10"><h4><a href="/book/rhzznzff.html">如何阻止男主发疯</a></h4></div>"#, "如何阻止男主发疯"),
+            ("preset-bqxia", #"<div class="item"><div class="itemtxt"><h3><a href="/1">夜无疆</a></h3></div></div>"#, "夜无疆"),
+            ("preset-luoxia123", #"<li class="list-group-item"><a href="/489/">风起青萍</a></li>"#, "风起青萍"),
+            ("preset-luoxiaread", #"<li><a href="https://luoxiadushu.com/1984/"><h2 class="pop-tit">1984</h2></a></li>"#, "1984"),
+            ("preset-kanxiaoshuo", #"<div class="book-card"><h3><a href="/novel/dzslshbygmm/">都重生了谁还不养个妹妹</a></h3></div>"#, "都重生了谁还不养个妹妹"),
+            ("preset-bimidu", #"<div class="media"><a href="/0/1/" title="全娱乐圈等我C位出道"></a></div>"#, "全娱乐圈等我C位出道"),
+            ("preset-quanbenio", #"<div class="list2"><h3><a href="/n/doupocangqiong/"><span>斗破苍穹</span></a></h3></div>"#, "斗破苍穹"),
+            ("preset-kxdu", #"<ul class="seeWell"><li><a href="/book/572/" title="斗罗大陆">马上阅读</a></li></ul>"#, "斗罗大陆"),
+            ("preset-kushuge", #"<div class="col-md-6"><dl><dd><h3><a href="/104/104318/">失忆后死对头成了我男朋友？</a></h3></dd></dl></div>"#, "失忆后死对头成了我男朋友？")
+        ]
+        for (id, html, title) in maintained {
+            guard let site = sites.first(where: { $0.id == id }) else {
+                errors.append("切换列表缺少 \(id)")
+                continue
+            }
+            let parsed = books(in: html, rule: site.source.exploreRule)
+            if parsed.first?.title != title {
+                errors.append("\(site.name)没有解析出书籍 \(parsed)")
+            }
         }
     }
 
@@ -3597,6 +3621,90 @@ enum LogicChecks {
         let explicitStatus = BookMetadataCleaner.clean(category: "都市", status: "状态：完结")
         if explicitStatus.category != "都市" || explicitStatus.status != "完结" {
             errors.append("显式状态归一不符: \(explicitStatus.category)/\(explicitStatus.status)")
+        }
+
+        // 8. 文字列表从同页封面卡补图；没有对应封面的书不能误用邻书封面；详情页封面容器可单独取回
+        let pageCoverOutcome = finishAsync { () -> (first: String, second: String, bare: String, fetched: String, neighbor: String) in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [CatalogURLStub.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+
+            let listHTML = """
+            <html><body>
+              <div class="item"><div class="image"><a href="/book/1"><img src="/covers/1.jpg" alt="甲书"/></a></div><a href="/book/1">甲书</a></div>
+              <div class="item"><div class="pic"><img src="/covers/2.jpg" alt="乙书"/></div><h3><a href="/book/2"><span>乙书</span></a></h3></div>
+              <ul class="gengxin">
+                <li><span class="name"><a href="/book/1">甲书</a></span><span class="jie"><a href="/book/1/9.html">第九章</a></span></li>
+                <li><span class="name"><a href="/book/2">乙书</a></span></li>
+                <li><span class="name"><a href="/book/3">丙书</a></span></li>
+              </ul>
+            </body></html>
+            """
+            let detailHTML = """
+            <html><body>
+              <h1>丙书</h1>
+              <div class="pic"><img src="/covers/3.jpg" alt="丙书"/></div>
+              <div class="pic"><img src="/covers/9.jpg" alt="别的书"/></div>
+            </body></html>
+            """
+            CatalogURLStub.setRoutes([
+                "/list": (200, Data(listHTML.utf8)),
+                "/book/3": (200, Data(detailHTML.utf8))
+            ])
+            let source = UniversalBookSource(
+                kind: .legado,
+                name: "列表封面源",
+                sourceURL: "https://listcover.test",
+                searchRule: SourceSearchRule(
+                    urlTemplate: "https://listcover.test/list",
+                    listSelector: "ul.gengxin li",
+                    nameSelector: "span.name a@text",
+                    detailURLSelector: "span.name a@href"
+                ),
+                tocRule: SourceTocRule(
+                    listSelector: "//div[@class='chapters']/a",
+                    nameSelector: "text",
+                    urlSelector: "href"
+                ),
+                exploreRule: SourceExploreRule(
+                    urlTemplate: "https://listcover.test/list",
+                    listSelector: "ul.gengxin li",
+                    nameSelector: "span.name a@text",
+                    detailURLSelector: "span.name a@href"
+                )
+            )
+            let catalog = RuleBasedBookCatalog(recordID: "list-cover", source: source, session: session)
+            let books = try await catalog.explore(channelURL: "https://listcover.test/list", selections: [:], page: 1)
+            let fetched = await catalog.fetchCover(bookID: "https://listcover.test/book/3")
+            let byID = Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0.coverURL) })
+            return (
+                byID["https://listcover.test/book/1"] ?? "",
+                byID["https://listcover.test/book/2"] ?? "",
+                byID["https://listcover.test/book/3"] ?? "missing",
+                fetched,
+                byID["https://listcover.test/book/2"] ?? ""
+            )
+        }
+        switch pageCoverOutcome {
+        case .failure(let error):
+            errors.append("列表封面回填测试失败 \(error)")
+        case .success(let result):
+            if result.first != "https://listcover.test/covers/1.jpg" {
+                errors.append("同页封面卡没有补给文字行: \(result.first)")
+            }
+            if result.second != "https://listcover.test/covers/2.jpg" {
+                errors.append("无链接包裹的封面没有按书名卡补上: \(result.second)")
+            }
+            if !result.bare.isEmpty {
+                errors.append("没有封面的书被安上了邻书封面: \(result.bare)")
+            }
+            if result.fetched != "https://listcover.test/covers/3.jpg" {
+                errors.append("详情页封面容器没有取回本书封面: \(result.fetched)")
+            }
+            if result.neighbor != "https://listcover.test/covers/2.jpg" {
+                errors.append("第二本书封面被串到别的书: \(result.neighbor)")
+            }
         }
     }
 

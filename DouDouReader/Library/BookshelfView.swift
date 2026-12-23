@@ -1025,6 +1025,33 @@ struct BookCoverImageView<Fallback: View>: View {
     }
 }
 
+/// 列表缺封面时，详情页补图最多同时 4 路，避免发现页一次打出整页请求。
+actor CoverBackfillGate {
+    static let shared = CoverBackfillGate()
+    private let limit = 4
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func leave() {
+        if waiters.isEmpty {
+            active = max(0, active - 1)
+        } else {
+            let next = waiters.removeFirst()
+            next.resume()
+        }
+    }
+}
+
 /// 全局缓存管理：列出有章节缓存的在线书，显示占用与章数，按书清理或全部清理。
 struct CacheManageSheet: View {
     @Environment(\.modelContext) private var modelContext

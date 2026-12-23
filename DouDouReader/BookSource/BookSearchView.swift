@@ -519,6 +519,31 @@ struct BookSearchView: View {
         }
         .buttonStyle(.plain)
         .disabled(addingID != nil)
+        .task(id: row.id + "\n" + row.coverURL) {
+            await backfillCover(row)
+        }
+    }
+
+    /// 搜索行没有封面时，向这本书的详情页补一张。书架上的书沿用已保存的封面。
+    private func backfillCover(_ row: SearchRow) async {
+        guard row.shelfBookID == nil,
+              row.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let sourceID = row.sourceID,
+              let catalog = searchCatalog(for: sourceID) else { return }
+        let generation = searchGeneration
+        let remoteID = row.remoteBookID
+        await CoverBackfillGate.shared.enter()
+        let cover = await catalog.fetchCover(bookID: remoteID)
+        await CoverBackfillGate.shared.leave()
+        guard !Task.isCancelled,
+              generation == searchGeneration,
+              !cover.isEmpty,
+              let index = batches.firstIndex(where: { $0.sourceID == sourceID }),
+              case .books(var books) = batches[index].phase,
+              let bookIndex = books.firstIndex(where: { $0.id == remoteID }),
+              books[bookIndex].coverURL.isEmpty else { return }
+        books[bookIndex].coverURL = cover
+        batches[index].phase = .books(books)
     }
 
     private func owned(_ row: SearchRow) -> Bool {

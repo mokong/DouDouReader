@@ -135,6 +135,28 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         )
     }
 
+    /// 列表卡片缺封面时，只打开详情页取封面，不解析整份目录。
+    func fetchCover(bookID: String) async -> String {
+        do {
+            let detailRequest = try makeDetailRequest(bookID: bookID)
+            guard let bookURL = detailRequest.url else { return "" }
+            let (detailData, detailResponse) = try await loadData(request: detailRequest)
+            let detailHtml = decode(detailData, response: detailResponse)
+            if let json = Self.jsonObject(from: detailHtml),
+               let cover = jsonCover(json, baseURL: bookURL) {
+                return cover
+            }
+            let detailRoot = HTMLMiniParser.parse(detailHtml)
+            let title = HTMLMiniParser.queryStrings(root: detailRoot, rule: "//h1/text()").first
+                ?? HTMLMiniParser.queryStrings(root: detailRoot, rule: "//h3//span/text()").first
+                ?? HTMLMiniParser.queryStrings(root: detailRoot, rule: "title").first
+                ?? ""
+            return extractDetailCoverURL(from: detailRoot, baseURL: bookURL, title: title)
+        } catch {
+            return ""
+        }
+    }
+
     /// 书架检查更新用：只拉详情页和目录，不下任何章节正文。
     func fetchTOC(bookID: String) async throws -> OnlineTOC {
         let prepared = try await prepare(bookID: bookID)
@@ -181,7 +203,12 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         query["bookName"] = title
         query["title"] = title
         query["author"] = author
-        let coverURL = extractDetailCoverURL(from: detailRoot, baseURL: bookURL)
+        let coverURL: String
+        if let json = Self.jsonObject(from: detailHtml), let jsonCover = jsonCover(json, baseURL: bookURL) {
+            coverURL = jsonCover
+        } else {
+            coverURL = extractDetailCoverURL(from: detailRoot, baseURL: bookURL, title: title)
+        }
 
         var chapters: [(title: String, url: URL)] = []
         if source.tocRule.listSelector.hasPrefix("$"), let json = Self.jsonObject(from: detailHtml) {
@@ -1534,7 +1561,13 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             ).first
             let detailHref = node.nearestHref(preferred: queriedHref) ?? ""
 
-            let coverURL = extractCoverURL(from: node, selector: selectors.cover, baseURL: baseURL)
+            let resolvedForCover = resolveURL(detailHref, relativeTo: baseURL.absoluteString)
+            let coverURL = extractCoverURL(
+                from: node,
+                selector: selectors.cover,
+                baseURL: baseURL,
+                bookURL: resolvedForCover
+            )
             let latestChapter = selectors.lastChapter.isEmpty
                 ? ""
                 : (HTMLMiniParser.queryStrings(root: node, rule: selectors.lastChapter).first ?? "")
@@ -1548,13 +1581,20 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             guard !title.isEmpty, let resolvedDetailURL = resolveURL(detailHref, relativeTo: baseURL.absoluteString) else {
                 continue
             }
-            guard seen.insert(resolvedDetailURL.absoluteString).inserted else {
+            let bookKey = resolvedDetailURL.absoluteString
+            if !seen.insert(bookKey).inserted {
+                // 同一本书可能先出现在无图文字行，后出现在带封面的书卡。后到的封面要补上。
+                if let index = books.firstIndex(where: { $0.id == bookKey }),
+                   books[index].coverURL.isEmpty,
+                   !coverURL.isEmpty {
+                    books[index].coverURL = coverURL
+                }
                 continue
             }
 
             let meta = BookMetadataCleaner.clean(category: category, status: status)
             books.append(CatalogBook(
-                id: resolvedDetailURL.absoluteString,
+                id: bookKey,
                 title: title,
                 author: author,
                 summary: summary,
@@ -1565,35 +1605,198 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             ))
         }
 
+        let pageCovers = pageCoverIndex(root: root, baseURL: baseURL)
+        for index in books.indices where books[index].coverURL.isEmpty {
+            if let cover = pageCovers[books[index].id], !cover.isEmpty {
+                books[index].coverURL = cover
+            }
+        }
         return books
     }
 
-    /// 提取列表项封面图：优先使用书源规则，其次兼容图片懒加载属性（data-original / data-src / data-lazy），并过滤站点的无封面占位图。
-    private func extractCoverURL(from node: HTMLNode, selector: String, baseURL: URL) -> String {
-        var candidates: [String] = []
-        if !selector.isEmpty {
-            candidates.append(contentsOf: HTMLMiniParser.queryStrings(root: node, rule: selector))
-        }
-        let fallbackRules = [
-            "//img/@data-original",
-            "//img/@data-src",
-            "//img/@data-lazy",
-            "//img/@data-echo",
-            "//img/@src"
-        ]
-        for rule in fallbackRules {
-            candidates.append(contentsOf: HTMLMiniParser.queryStrings(root: node, rule: rule))
-        }
-        for raw in candidates {
-            if let valid = validatedCoverURL(raw, relativeTo: baseURL) {
-                return valid
+    /// 列表行经常只有书名。同一页其它书卡如果指向同一地址，就把那张封面补给这本书。
+    private func pageCoverIndex(root: HTMLNode, baseURL: URL) -> [String: String] {
+        var covers: [String: String] = [:]
+        for anchor in HTMLMiniParser.queryNodes(root: root, rule: "//a") {
+            guard let href = anchor.get(attr: "href"),
+                  let url = resolveURL(href, relativeTo: baseURL.absoluteString) else { continue }
+            let key = url.absoluteString
+            if covers[key] != nil { continue }
+            let cover = extractCoverURL(from: anchor, selector: "", baseURL: baseURL, bookURL: url)
+            if !cover.isEmpty {
+                covers[key] = cover
             }
+        }
+        return covers
+    }
+
+    /// 提取列表项封面图：优先使用书源规则，其次兼容图片懒加载属性、srcset 和背景图，并过滤站点的无封面占位图。
+    private func extractCoverURL(from node: HTMLNode, selector: String, baseURL: URL, bookURL: URL? = nil) -> String {
+        if let cover = coverCandidates(in: node, selector: selector, baseURL: baseURL, bookURL: bookURL) {
+            return cover
+        }
+        // 书名链接本身没有图时，只向上找仍然只包含这一本书的卡片，避免把旁边那本的封面安过来。
+        var current = node.parent
+        var depth = 0
+        while let parent = current, depth < 5 {
+            if bookLinkCount(in: parent) > 3 { break }
+            if let bookURL, !containerMentions(parent, bookURL: bookURL, baseURL: baseURL) {
+                current = parent.parent
+                depth += 1
+                continue
+            }
+            if let cover = coverCandidates(in: parent, selector: "", baseURL: baseURL, bookURL: bookURL) {
+                return cover
+            }
+            current = parent.parent
+            depth += 1
         }
         return ""
     }
 
+    private func coverCandidates(in node: HTMLNode, selector: String, baseURL: URL, bookURL: URL?) -> String? {
+        if !selector.isEmpty {
+            for raw in HTMLMiniParser.queryStrings(root: node, rule: selector) {
+                let piece = firstImageCandidate(raw)
+                if let valid = validatedCoverURL(piece, relativeTo: baseURL) {
+                    return valid
+                }
+            }
+        }
+        let imageAttributes = ["data-original", "data-src", "data-lazy", "data-lazy-src", "data-echo", "data-url", "src", "srcset", "data-srcset"]
+        for image in HTMLMiniParser.queryNodes(root: node, rule: "//img") {
+            if let bookURL, !imageBelongs(image, bookURL: bookURL, baseURL: baseURL, container: node) {
+                continue
+            }
+            for attribute in imageAttributes {
+                guard let raw = image.get(attr: attribute) else { continue }
+                let piece = firstImageCandidate(raw)
+                if let valid = validatedCoverURL(piece, relativeTo: baseURL) {
+                    return valid
+                }
+            }
+        }
+        if bookURL == nil || linksAllSameBook(node, bookURL: bookURL, baseURL: baseURL) {
+            for raw in backgroundImageURLs(in: node) {
+                let piece = firstImageCandidate(raw)
+                if let valid = validatedCoverURL(piece, relativeTo: baseURL) {
+                    return valid
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 图片包在链接里时，链接必须指向这本书。图片不在链接里时，容器里的链接都得属于这本书。
+    private func imageBelongs(_ image: HTMLNode, bookURL: URL, baseURL: URL, container: HTMLNode) -> Bool {
+        var current = image.parent
+        while let node = current {
+            if node.tag == "a", let href = node.get(attr: "href"),
+               let url = resolveURL(href, relativeTo: baseURL.absoluteString) {
+                return sameBook(url, bookURL)
+            }
+            if node === container { break }
+            current = node.parent
+        }
+        return linksAllSameBook(container, bookURL: bookURL, baseURL: baseURL)
+    }
+
+    private func containerMentions(_ node: HTMLNode, bookURL: URL, baseURL: URL) -> Bool {
+        for anchor in HTMLMiniParser.queryNodes(root: node, rule: "//a") {
+            guard let href = anchor.get(attr: "href"),
+                  let url = resolveURL(href, relativeTo: baseURL.absoluteString) else { continue }
+            if sameBook(url, bookURL) { return true }
+        }
+        if node.tag == "a", let href = node.get(attr: "href"),
+           let url = resolveURL(href, relativeTo: baseURL.absoluteString) {
+            return sameBook(url, bookURL)
+        }
+        return false
+    }
+
+    private func linksAllSameBook(_ node: HTMLNode, bookURL: URL?, baseURL: URL) -> Bool {
+        guard let bookURL else { return true }
+        var sawBook = false
+        var anchors = HTMLMiniParser.queryNodes(root: node, rule: "//a")
+        if node.tag == "a" { anchors.insert(node, at: 0) }
+        for anchor in anchors {
+            guard let href = anchor.get(attr: "href"), !href.isEmpty, !href.hasPrefix("javascript:") else { continue }
+            guard let url = resolveURL(href, relativeTo: baseURL.absoluteString) else { continue }
+            if sameBook(url, bookURL) {
+                sawBook = true
+            } else {
+                return false
+            }
+        }
+        return sawBook
+    }
+
+    /// 章节地址通常落在书籍地址下面。`/book/12` 不能算成 `/book/1` 的同一本书。
+    private func sameBook(_ url: URL, _ bookURL: URL) -> Bool {
+        if url.absoluteString == bookURL.absoluteString { return true }
+        guard url.host == bookURL.host else { return false }
+        let bookPath = bookURL.path.hasSuffix("/") ? bookURL.path : bookURL.path + "/"
+        guard bookPath.count > 1 else { return false }
+        return url.path.hasPrefix(bookPath)
+    }
+
+    private func firstImageCandidate(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains(",") || trimmed.contains(" ") else { return trimmed }
+        let first = trimmed.split(separator: ",").first.map(String.init) ?? trimmed
+        return first.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? first
+    }
+
+    private func backgroundImageURLs(in node: HTMLNode) -> [String] {
+        var urls: [String] = []
+        var pending = [node]
+        while let current = pending.popLast() {
+            if let style = current.get(attr: "style"),
+               let regex = Self.backgroundURLRegex {
+                let ns = style as NSString
+                let matches = regex.matches(in: style, range: NSRange(location: 0, length: ns.length))
+                for match in matches where match.numberOfRanges > 1 {
+                    urls.append(ns.substring(with: match.range(at: 1)))
+                }
+            }
+            pending.append(contentsOf: current.children)
+        }
+        return urls
+    }
+
+    private func bookLinkCount(in node: HTMLNode) -> Int {
+        var count = 0
+        var pending = [node]
+        while let current = pending.popLast() {
+            if current.tag == "a", let href = current.get(attr: "href"), !href.isEmpty, !href.hasPrefix("javascript:") {
+                count += 1
+                if count > 3 { return count }
+            }
+            pending.append(contentsOf: current.children)
+        }
+        return count
+    }
+
+    private static let backgroundURLRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"url\(\s*['"]?([^'")]+)['"]?\s*\)"#, options: .caseInsensitive)
+    }()
+
+    private func jsonCover(_ json: Any, baseURL: URL) -> String? {
+        guard let dict = json as? [String: Any] else { return nil }
+        let keys = ["cover", "coverUrl", "coverURL", "img", "coverImage", "image"]
+        for key in keys {
+            if let raw = dict[key] as? String, let valid = validatedCoverURL(raw, relativeTo: baseURL) {
+                return valid
+            }
+        }
+        if let data = dict["data"] as? [String: Any] {
+            return jsonCover(data, baseURL: baseURL)
+        }
+        return nil
+    }
+
     /// 提取详情页封面图：优先使用 infoCoverSelector，其次尝试 OpenGraph og:image 与常见封面容器。
-    private func extractDetailCoverURL(from root: HTMLNode, baseURL: URL) -> String {
+    private func extractDetailCoverURL(from root: HTMLNode, baseURL: URL, title: String = "") -> String {
         var candidates: [String] = []
         if !source.tocRule.infoCoverSelector.isEmpty {
             candidates.append(contentsOf: HTMLMiniParser.queryStrings(root: root, rule: source.tocRule.infoCoverSelector))
@@ -1609,13 +1812,30 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
             "//div[@class='booknav2']//img/@src",
             "//div[@class='cover']//img/@data-original",
             "//div[@class='cover']//img/@data-src",
-            "//div[@class='cover']//img/@src"
+            "//div[@class='cover']//img/@src",
+            "//div[@class='pic']//img/@data-original",
+            "//div[@class='pic']//img/@data-src",
+            "//div[@class='pic']//img/@src",
+            "//div[contains(@class,'book-cover')]//img/@data-src",
+            "//div[contains(@class,'book-cover')]//img/@src",
+            "//div[@id='bookimg']//img/@src"
         ]
         for rule in detailFallbackRules {
             candidates.append(contentsOf: HTMLMiniParser.queryStrings(root: root, rule: rule))
         }
         for raw in candidates {
-            if let valid = validatedCoverURL(raw, relativeTo: baseURL) {
+            if let valid = validatedCoverURL(firstImageCandidate(raw), relativeTo: baseURL) {
+                return valid
+            }
+        }
+        let needle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return "" }
+        for image in HTMLMiniParser.queryNodes(root: root, rule: "//img") {
+            let alt = image.get(attr: "alt") ?? ""
+            guard !alt.isEmpty, alt.contains(needle) || needle.contains(alt) else { continue }
+            for attribute in ["data-original", "data-src", "src"] {
+                guard let raw = image.get(attr: attribute),
+                      let valid = validatedCoverURL(firstImageCandidate(raw), relativeTo: baseURL) else { continue }
                 return valid
             }
         }
@@ -1633,14 +1853,15 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
 
     nonisolated static func isPlaceholderCover(_ urlString: String) -> Bool {
         let lower = urlString.lowercased()
-        if lower.hasPrefix("javascript:") || lower.hasPrefix("data:image/gif") || lower.hasPrefix("about:") {
+        if lower.hasPrefix("javascript:") || lower.hasPrefix("data:") || lower.hasPrefix("about:") {
             return true
         }
         let placeholders = [
             "nocover", "no-cover", "no_cover", "noimg", "no-img", "no_img",
             "nopic", "no-pic", "no_pic", "default.jpg", "default.png",
             "default_cover", "default-cover", "defaultcover", "none.gif",
-            "blank.gif", "loading.gif", "lazy.gif", "/s.gif"
+            "blank.gif", "loading.gif", "lazy.gif", "/s.gif", "zanwu",
+            "/style/logo", "logo.png", "logo.jpg"
         ]
         for token in placeholders where lower.contains(token) {
             return true

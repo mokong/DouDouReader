@@ -392,6 +392,9 @@ struct SourceBrowserView: View {
                         coverURL: book.coverURL,
                         latestChapter: book.latestChapter
                     )
+                    .task(id: book.id + "\n" + book.coverURL) {
+                        await backfillCover(bookID: book.id, discover: isDiscover)
+                    }
                 }
                 if isDiscover {
                     loadMoreFooter
@@ -696,6 +699,28 @@ struct SourceBrowserView: View {
             guard generation == discoverGeneration else { return }
             discoverBooks = []
             discoverError = error.localizedDescription
+        }
+    }
+
+    /// 列表行经常只有书名。卡片露出来以后，再向详情页补封面。
+    private func backfillCover(bookID: String, discover: Bool) async {
+        let current = discover ? discoverBooks : searchResults
+        guard let book = current.first(where: { $0.id == bookID }),
+              book.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let catalog = activeCatalog as? any IncrementalBookCatalog else { return }
+        let generation = discoverGeneration
+        await CoverBackfillGate.shared.enter()
+        let cover = await catalog.fetchCover(bookID: bookID)
+        await CoverBackfillGate.shared.leave()
+        guard !Task.isCancelled, !cover.isEmpty else { return }
+        if discover {
+            guard generation == discoverGeneration,
+                  let index = discoverBooks.firstIndex(where: { $0.id == bookID }),
+                  discoverBooks[index].coverURL.isEmpty else { return }
+            discoverBooks[index].coverURL = cover
+        } else if let index = searchResults.firstIndex(where: { $0.id == bookID }),
+                  searchResults[index].coverURL.isEmpty {
+            searchResults[index].coverURL = cover
         }
     }
 

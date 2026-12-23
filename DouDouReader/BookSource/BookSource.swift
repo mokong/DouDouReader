@@ -278,6 +278,7 @@ nonisolated protocol BookCatalog {
 nonisolated protocol IncrementalBookCatalog: BookCatalog {
     func fetchOpening(bookID: String) async throws -> OnlineOpening
     func fetchChapterText(url: String) async throws -> String
+    func fetchCover(bookID: String) async -> String
 }
 
 extension IncrementalBookCatalog {
@@ -285,6 +286,11 @@ extension IncrementalBookCatalog {
     func fetchTOC(bookID: String) async throws -> OnlineTOC {
         let opening = try await fetchOpening(bookID: bookID)
         return OnlineTOC(title: opening.title, author: opening.author, chapters: opening.chapters, coverURL: opening.coverURL)
+    }
+
+    /// 列表没有封面时补一张。默认走目录结果里的封面。
+    func fetchCover(bookID: String) async -> String {
+        (try? await fetchTOC(bookID: bookID))?.coverURL ?? ""
     }
 }
 

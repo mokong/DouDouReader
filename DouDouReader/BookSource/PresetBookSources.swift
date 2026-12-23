@@ -153,6 +153,7 @@ enum PresetBookSources {
             )
         ]
         items.append(contentsOf: extraVerifiedPresets())
+        items.append(contentsOf: maintainedVerifiedPresets())
         return items
     }
 
@@ -549,6 +550,17 @@ enum PresetBookSources {
         add("preset-hetushu", "和图书", "hetushu.com", "文本/小说")
         add("preset-bkneng", "不可能的世界", "wenxue.bkneng.com", "文本/小说")
         add("preset-sangshu", "九九藏书", "www.sangshixs.com", "文本/小说")
+        add("preset-deqi", "得奇小说网", "www.deqitxt.com", "文本/小说")
+        add("preset-sudugu", "速读谷", "www.sudugu520.com", "文本/小说")
+        add("preset-wanwx", "玩文学", "www.wanwx.com", "文本/小说")
+        add("preset-bqxia", "笔下之趣", "www.bqquge.org", "文本/小说")
+        add("preset-luoxia123", "落霞小说", "www.luoxia123.com", "文本/小说")
+        add("preset-luoxiaread", "落霞读书", "luoxiadushu.com", "文本/小说")
+        add("preset-kanxiaoshuo", "看小说网", "kanxiaoshuo.org", "文本/小说")
+        add("preset-bimidu", "笔迷读", "www.bimidu.com", "文本/小说")
+        add("preset-quanbenio", "全本小说网io", "quanben.io", "文本/小说")
+        add("preset-kxdu", "开心文学", "www.kxdu.net", "文本/小说")
+        add("preset-kushuge", "酷书阁", "www.kushuge.com", "文本/小说")
 
         add("site-zongheng", "纵横中文网", "www.zongheng.com", "TOP", icon: "🦁", note: "(索引源,QQ频道:香色闺阁)")
         add("site-shuqi", "书旗小说", "www.shuqi.com", "文本/小说", note: "(只用于看榜单)")
