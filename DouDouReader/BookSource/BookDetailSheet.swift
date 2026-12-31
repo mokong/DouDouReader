@@ -17,12 +17,20 @@ struct BookDetailDraft: Identifiable, Equatable {
 struct BookDetailSheet: View {
     var draft: BookDetailDraft
     var catalog: (any IncrementalBookCatalog)?
-    var onRead: () -> Void
+    var onRead: (OnlineTOC?, Int) -> Void
+    var onAddToShelf: ((OnlineTOC?) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var toc: OnlineTOC?
     @State private var loading = true
     @State private var errorText: String?
+    @State private var descending = false
+    @State private var addedToShelf = false
+
+    private var ascendingChapters: [RemoteChapterRef] {
+        guard let toc else { return [] }
+        return RemoteChapterList.normalizedAscending(toc.chapters)
+    }
 
     var body: some View {
         NavigationStack {
@@ -56,33 +64,77 @@ struct BookDetailSheet: View {
                             .foregroundStyle(.primary)
                     }
 
+                    HStack(spacing: 12) {
+                        if let onAddToShelf {
+                            Button {
+                                addedToShelf = true
+                                onAddToShelf(toc)
+                            } label: {
+                                Text(addedToShelf ? "已在书架" : "加入书架")
+                                    .font(.headline)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(loading || ascendingChapters.isEmpty || addedToShelf)
+                        }
+
+                        Button {
+                            onRead(toc, 0)
+                        } label: {
+                            Text("开始阅读")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(loading || ascendingChapters.isEmpty)
+                    }
+
                     if loading {
                         ProgressView("正在读取目录...")
                     } else if let errorText {
                         Text(errorText)
                             .foregroundStyle(.secondary)
-                    } else if let toc {
-                        Text("目录 \(toc.chapters.count) 章")
-                            .font(.headline)
-                        ForEach(Array(toc.chapters.prefix(12).enumerated()), id: \.offset) { _, chapter in
-                            Text(chapter.title)
-                                .font(.subheadline)
+                    } else if !ascendingChapters.isEmpty {
+                        HStack {
+                            Text("目录 \(ascendingChapters.count) 章")
+                                .font(.headline)
+                            Spacer()
+                            Button {
+                                descending.toggle()
+                            } label: {
+                                Label(descending ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
+                                    .font(.subheadline)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        if toc.chapters.count > 12 {
-                            Text("还有 \(toc.chapters.count - 12) 章")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
 
-                    Button(action: onRead) {
-                        Text("开始阅读")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                        let entries = ascendingChapters.enumerated().map { (index: $0.offset, chapter: $0.element) }
+                        let displayed = descending ? Array(entries.reversed()) : entries
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(displayed, id: \.index) { item in
+                                Button {
+                                    onRead(toc, item.index)
+                                } label: {
+                                    HStack {
+                                        Text(item.chapter.title)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Divider()
+                            }
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(loading || toc?.chapters.isEmpty == true)
                 }
                 .padding(20)
             }

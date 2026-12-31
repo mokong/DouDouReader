@@ -95,7 +95,19 @@ struct SettingsPanel: View {
                 Image(systemName: "sun.min")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Slider(value: $settings.brightness, in: 0.15...1.0, step: 0.01)
+                Slider(
+                    value: Binding(
+                        get: { settings.brightness },
+                        set: { newValue in
+                            settings.brightness = newValue
+                            if settings.followSystemBrightness {
+                                settings.followSystemBrightness = false
+                            }
+                        }
+                    ),
+                    in: 0.15...1.0,
+                    step: 0.01
+                )
                 Image(systemName: "sun.max.fill")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -103,6 +115,20 @@ struct SettingsPanel: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(width: 36, alignment: .trailing)
+                Button {
+                    settings.followSystemBrightness.toggle()
+                } label: {
+                    Text("系统")
+                        .font(.caption.weight(settings.followSystemBrightness ? .semibold : .regular))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            settings.followSystemBrightness ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(settings.followSystemBrightness ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
             }
 
             // 2. 香色经典护眼色卡横排
@@ -342,6 +368,16 @@ struct SettingsPanel: View {
                     options: PageTurnMode.allCases.map { ($0.title, $0) },
                     selection: settings.pageMode
                 ) { settings.pageMode = $0 }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("点按翻页区域")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ChoiceButtons(
+                    options: TapZoneMode.allCases.map { ($0.title, $0) },
+                    selection: settings.tapZoneMode
+                ) { settings.tapZoneMode = $0 }
             }
 
             VStack(alignment: .leading, spacing: 6) {

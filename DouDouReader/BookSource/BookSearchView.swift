@@ -69,9 +69,7 @@ struct BookSearchView: View {
         .toolbar(.visible, for: .navigationBar)
         .toolbarBackground(ShelfInk.paper, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(.light, for: .navigationBar)
         #endif
-        .preferredColorScheme(.light)
         .tint(ShelfInk.accent)
         .alert("搜索", isPresented: errorPresented) {
             Button("好", role: .cancel) {}
@@ -79,10 +77,17 @@ struct BookSearchView: View {
             Text(errorText ?? "")
         }
         .sheet(item: $pendingDetail) { draft in
-            BookDetailSheet(draft: draft, catalog: searchCatalog(for: draft.sourceID)) {
-                pendingDetail = nil
-                Task { await open(draft) }
-            }
+            BookDetailSheet(
+                draft: draft,
+                catalog: searchCatalog(for: draft.sourceID),
+                onRead: { toc, chapterIndex in
+                    pendingDetail = nil
+                    Task { await open(draft, toc: toc, openingIndex: chapterIndex) }
+                },
+                onAddToShelf: { toc in
+                    Task { await addToShelf(draft, toc: toc) }
+                }
+            )
         }
         .onAppear {
             history = BookSearchHistory.load()
@@ -321,8 +326,8 @@ struct BookSearchView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 6)
                     }
-                    ForEach(rows) { row in
-                        resultRow(row)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        resultRow(row, index: index)
                         Rectangle()
                             .fill(ShelfInk.line)
                             .frame(height: 1)
@@ -444,13 +449,21 @@ struct BookSearchView: View {
                 keyOrder.append(key)
             }
         }
-        return keyOrder.compactMap { key in
+        let merged = keyOrder.compactMap { key -> (row: SearchRow, hits: Int)? in
             guard var row = rowsByKey[key] else { return nil }
-            if (hitCount[key] ?? 0) > 1 {
-                row.sourceName = "多源×\(hitCount[key] ?? 0)"
+            let hits = hitCount[key] ?? 0
+            if hits > 1 {
+                row.sourceName = "多源×\(hits)"
             }
-            return row
+            return (row: row, hits: hits)
         }
+        return BookSearch.sortHitsByRelevance(
+            merged,
+            query: needle,
+            title: { $0.row.title },
+            author: { $0.row.author },
+            hitCount: { $0.hits }
+        ).map(\.row)
     }
 
     private func meta(_ book: CatalogBook) -> String {
@@ -460,7 +473,7 @@ struct BookSearchView: View {
             .joined(separator: " · ")
     }
 
-    private func resultRow(_ row: SearchRow) -> some View {
+    private func resultRow(_ row: SearchRow, index: Int) -> some View {
         Button {
             if row.shelfBookID != nil {
                 Task { await open(row) }
@@ -519,14 +532,16 @@ struct BookSearchView: View {
         }
         .buttonStyle(.plain)
         .disabled(addingID != nil)
-        .task(id: row.id + "\n" + row.coverURL) {
-            await backfillCover(row)
+        .task(id: "\(searching)-\(row.id)-\(row.coverURL)") {
+            await backfillCover(row, index: index)
         }
     }
 
     /// 搜索行没有封面时，向这本书的详情页补一张。书架上的书沿用已保存的封面。
-    private func backfillCover(_ row: SearchRow) async {
-        guard row.shelfBookID == nil,
+    private func backfillCover(_ row: SearchRow, index: Int) async {
+        guard !searching,
+              index < 8,
+              row.shelfBookID == nil,
               row.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let sourceID = row.sourceID,
               let catalog = searchCatalog(for: sourceID) else { return }
@@ -634,7 +649,7 @@ struct BookSearchView: View {
         return BookSourceLibrary.catalog(for: source) as? any IncrementalBookCatalog
     }
 
-    private func open(_ draft: BookDetailDraft) async {
+    private func open(_ draft: BookDetailDraft, toc: OnlineTOC? = nil, openingIndex: Int = 0) async {
         await open(
             SearchRow(
                 id: draft.bookID,
@@ -647,11 +662,40 @@ struct BookSearchView: View {
                 sourceID: draft.sourceID,
                 remoteBookID: draft.bookID,
                 coverURL: draft.coverURL
-            )
+            ),
+            toc: toc,
+            openingIndex: openingIndex
         )
     }
 
-    private func open(_ row: SearchRow) async {
+    private func addToShelf(_ draft: BookDetailDraft, toc: OnlineTOC?) async {
+        let remoteID = draft.bookID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remoteID.isEmpty else { return }
+        if BookLibrary.existingRemote(bookID: remoteID, context: modelContext) != nil
+            || BookLibrary.existingOnline(title: draft.title, author: draft.author, context: modelContext) != nil {
+            return
+        }
+        guard let catalog = searchCatalog(for: draft.sourceID) else {
+            errorText = "这个书源不能按章阅读"
+            return
+        }
+        do {
+            _ = try await importBook(
+                title: draft.title,
+                author: draft.author,
+                remoteID: remoteID,
+                sourceID: draft.sourceID,
+                coverURL: draft.coverURL,
+                catalog: catalog,
+                toc: toc,
+                openingIndex: 0
+            )
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func open(_ row: SearchRow, toc: OnlineTOC? = nil, openingIndex: Int = 0) async {
         if let shelfID = row.shelfBookID {
             onOpen(shelfID)
             return
@@ -659,7 +703,7 @@ struct BookSearchView: View {
         let remoteID = row.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !remoteID.isEmpty, let sourceID = row.sourceID else { return }
         addingID = row.id
-        status = "正在读取第一章..."
+        status = openingIndex > 0 ? "正在读取章节..." : "正在读取第一章..."
         defer {
             addingID = nil
             status = ""
@@ -673,36 +717,80 @@ struct BookSearchView: View {
             onOpen(existing.id)
             return
         }
-        let sources = BookSourceLibrary.switchable(records: sourceRecords)
-        guard let source = sources.first(where: { $0.id == sourceID }),
-              let catalog = BookSourceLibrary.catalog(for: source) as? any IncrementalBookCatalog else {
+        guard let catalog = searchCatalog(for: sourceID) else {
             errorText = "这个书源不能按章阅读"
             return
         }
         do {
+            let imported = try await importBook(
+                title: row.title,
+                author: row.author,
+                remoteID: remoteID,
+                sourceID: sourceID,
+                coverURL: row.coverURL,
+                catalog: catalog,
+                toc: toc,
+                openingIndex: openingIndex
+            )
+            onOpen(imported.book.id)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func importBook(
+        title: String,
+        author: String,
+        remoteID: String,
+        sourceID: String,
+        coverURL: String,
+        catalog: any IncrementalBookCatalog,
+        toc: OnlineTOC?,
+        openingIndex: Int
+    ) async throws -> ImportedBook {
+        let imported: ImportedBook
+        if let toc, !toc.chapters.isEmpty {
+            let normalized = RemoteChapterList.normalizedAscending(toc.chapters)
+            let targetIndex = normalized.indices.contains(openingIndex) ? openingIndex : 0
+            let body = try await catalog.fetchChapterText(url: normalized[targetIndex].url)
+            let importedTitle = toc.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedCover = toc.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? coverURL : toc.coverURL
+            let resolvedAuthor = toc.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? author : toc.author
+            imported = try BookLibrary.importOnline(
+                text: "",
+                suggestedTitle: importedTitle.isEmpty ? title : importedTitle,
+                author: resolvedAuthor,
+                remoteBookID: remoteID,
+                remoteSourceID: sourceID,
+                chapters: normalized,
+                openingBody: body,
+                coverURL: resolvedCover,
+                openingIndex: targetIndex,
+                context: modelContext
+            )
+        } else {
             let opening = try await catalog.fetchOpening(bookID: remoteID)
             let importedTitle = opening.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedCover = opening.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? row.coverURL : opening.coverURL
-            let imported = try BookLibrary.importOnline(
+            let resolvedCover = opening.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? coverURL : opening.coverURL
+            imported = try BookLibrary.importOnline(
                 text: opening.text,
-                suggestedTitle: importedTitle.isEmpty ? row.title : importedTitle,
-                author: row.author,
+                suggestedTitle: importedTitle.isEmpty ? title : importedTitle,
+                author: author,
                 remoteBookID: remoteID,
                 remoteSourceID: sourceID,
                 chapters: opening.chapters,
                 openingBody: opening.openingBody,
                 coverURL: resolvedCover,
+                openingIndex: 0,
                 context: modelContext
             )
-            let listedAuthor = row.author.trimmingCharacters(in: .whitespacesAndNewlines)
-            if imported.isNew, imported.book.author.isEmpty, !listedAuthor.isEmpty, listedAuthor != "未知作者" {
-                imported.book.author = listedAuthor
-                try? modelContext.save()
-            }
-            onOpen(imported.book.id)
-        } catch {
-            errorText = error.localizedDescription
         }
+        let listedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        if imported.isNew, imported.book.author.isEmpty, !listedAuthor.isEmpty, listedAuthor != "未知作者" {
+            imported.book.author = listedAuthor
+            try? modelContext.save()
+        }
+        return imported
     }
 }
 

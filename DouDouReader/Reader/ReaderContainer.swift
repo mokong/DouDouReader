@@ -45,6 +45,17 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
     private var syncing = false
     private var flow = PageTurnFlow()
     private var settleWork: DispatchWorkItem?
+    private var coverPanGesture: UIPanGestureRecognizer?
+
+    private struct CoverPanSession {
+        var forward: Bool
+        var targetPos: ReaderPosition
+        var targetVC: PageContentController
+        var containerView: UIView
+        var movingOverlay: UIView
+        var width: CGFloat
+    }
+    private var coverPanSession: CoverPanSession?
 
     init(engine: ReaderEngine, settings: ReaderSettingsStore) {
         self.engine = engine
@@ -440,6 +451,9 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
     }
 
     private func installPageController(_ mode: PageTurnMode) {
+        coverPanSession?.containerView.removeFromSuperview()
+        coverPanSession = nil
+        coverPanGesture = nil
         if let pageController {
             pageController.willMove(toParent: nil)
             pageController.view.removeFromSuperview()
@@ -467,6 +481,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         controller.didMove(toParent: self)
         pageController = controller
         installTap()
+        installCoverPanIfNeeded(mode)
         updateForeignGestures()
     }
 
@@ -545,14 +560,164 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         linkedGestureCount = pageController?.gestureRecognizers.count ?? 0
     }
 
+    private func installCoverPanIfNeeded(_ mode: PageTurnMode) {
+        guard let host = pageController?.view else { return }
+        host.gestureRecognizers?
+            .filter { $0.name == "readerCoverPan" }
+            .forEach { host.removeGestureRecognizer($0) }
+        coverPanGesture = nil
+        guard mode == .cover else { return }
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCoverPan(_:)))
+        pan.name = "readerCoverPan"
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = self
+        host.addGestureRecognizer(pan)
+        coverPanGesture = pan
+    }
+
     private func updateForeignGestures() {
-        let paging = effectiveMode != .none
+        let mode = effectiveMode
+        let paging = mode != .none
         pageController?.gestureRecognizers.forEach { gesture in
             if gesture is UITapGestureRecognizer {
                 gesture.isEnabled = false
-            } else if gesture.name != "readerTap" && gesture.name != "readerLongPress" {
+            } else if gesture.name != "readerTap" && gesture.name != "readerLongPress" && gesture.name != "readerCoverPan" {
                 gesture.isEnabled = paging
             }
+        }
+        if mode == .cover {
+            internalScroll()?.isScrollEnabled = false
+            coverPanGesture?.isEnabled = true
+        } else {
+            internalScroll()?.isScrollEnabled = true
+            coverPanGesture?.isEnabled = false
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer.name == "readerCoverPan" else { return true }
+        guard effectiveMode == .cover,
+              !flow.isBusy,
+              let pan = gestureRecognizer as? UIPanGestureRecognizer,
+              let host = pageController?.view else { return false }
+        let location = pan.location(in: host)
+        // 保留左边缘 38pt 亮度手势区域，防止拦截左边缘上下滑动
+        guard location.x >= 38 else { return false }
+        let velocity = pan.velocity(in: host)
+        return abs(velocity.x) > abs(velocity.y)
+    }
+
+    @objc private func handleCoverPan(_ pan: UIPanGestureRecognizer) {
+        guard let pageController, let host = pageController.view else { return }
+        switch pan.state {
+        case .began:
+            guard coverPanSession == nil, effectiveMode == .cover else { return }
+            let vx = pan.velocity(in: host).x
+            let tx = pan.translation(in: host).x
+            let dx = abs(tx) > 0.5 ? tx : vx
+            guard dx != 0 else { return }
+            let forward = dx < 0
+
+            let targetPos: ReaderPosition
+            if forward {
+                if let next = engine.neighbor(after: displayed) {
+                    targetPos = next
+                } else if displayed.boundaryRemote == nil && displayed.chapterIndex < engine.chapters.count {
+                    targetPos = ReaderPosition(chapterIndex: engine.chapters.count, pageIndex: 0)
+                } else {
+                    return
+                }
+            } else {
+                guard let prev = engine.neighbor(before: displayed) else { return }
+                targetPos = prev
+            }
+
+            let width = max(host.bounds.width, 1)
+            let targetVC = makePage(targetPos)
+            let containerView = UIView(frame: host.bounds)
+            containerView.clipsToBounds = true
+            containerView.isUserInteractionEnabled = false
+
+            let movingOverlay = UIView(frame: host.bounds)
+            movingOverlay.isUserInteractionEnabled = false
+            movingOverlay.layer.shadowColor = UIColor.black.cgColor
+            movingOverlay.layer.shadowOpacity = theme.isDark ? 0.48 : 0.22
+            movingOverlay.layer.shadowRadius = 10
+            movingOverlay.layer.shadowOffset = CGSize(width: 4, height: 0)
+            movingOverlay.layer.shadowPath = UIBezierPath(rect: movingOverlay.bounds).cgPath
+
+            if forward {
+                guard let oldSnapshot = host.snapshotView(afterScreenUpdates: false) else { return }
+                targetVC.view.frame = containerView.bounds
+                containerView.addSubview(targetVC.view)
+                targetVC.view.layoutIfNeeded()
+
+                oldSnapshot.frame = movingOverlay.bounds
+                movingOverlay.addSubview(oldSnapshot)
+                containerView.addSubview(movingOverlay)
+            } else {
+                targetVC.view.frame = movingOverlay.bounds
+                movingOverlay.addSubview(targetVC.view)
+                targetVC.view.layoutIfNeeded()
+                movingOverlay.transform = CGAffineTransform(translationX: -width, y: 0)
+                containerView.addSubview(movingOverlay)
+            }
+
+            host.addSubview(containerView)
+            coverPanSession = CoverPanSession(
+                forward: forward,
+                targetPos: targetPos,
+                targetVC: targetVC,
+                containerView: containerView,
+                movingOverlay: movingOverlay,
+                width: width
+            )
+            flow.beginInteractive()
+            armSettleWatchdog()
+
+        case .changed:
+            guard let session = coverPanSession else { return }
+            let tx = pan.translation(in: host).x
+            let clampedX = session.forward ? min(0, tx) : min(0, tx - session.width)
+            session.movingOverlay.transform = CGAffineTransform(translationX: clampedX, y: 0)
+
+        case .ended, .cancelled, .failed:
+            guard let session = coverPanSession else { return }
+            coverPanSession = nil
+            let tx = pan.translation(in: host).x
+            let vx = pan.velocity(in: host).x
+            let cancelled = pan.state == .cancelled || pan.state == .failed
+            let completed = !cancelled && (abs(tx) > session.width * 0.22 || (session.forward ? vx < -320 : vx > 320))
+            let targetTransform: CGAffineTransform
+            if completed {
+                targetTransform = session.forward ? CGAffineTransform(translationX: -session.width, y: 0) : .identity
+            } else {
+                targetTransform = session.forward ? .identity : CGAffineTransform(translationX: -session.width, y: 0)
+            }
+            UIView.animate(
+                withDuration: 0.2,
+                delay: 0,
+                options: [.curveEaseOut, .beginFromCurrentState]
+            ) {
+                session.movingOverlay.transform = targetTransform
+            } completion: { [weak self] _ in
+                guard let self else {
+                    session.containerView.removeFromSuperview()
+                    return
+                }
+                if completed {
+                    let direction: UIPageViewController.NavigationDirection = session.forward ? .forward : .reverse
+                    pageController.setViewControllers([session.targetVC], direction: direction, animated: false, completion: nil)
+                    self.displayed = session.targetPos
+                    self.engine.adopt(position: session.targetPos)
+                }
+                session.containerView.removeFromSuperview()
+                self.flow.endInteractive()
+                self.settle()
+            }
+
+        default:
+            break
         }
     }
 

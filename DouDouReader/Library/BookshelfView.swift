@@ -15,6 +15,7 @@ enum ShelfDestination: Hashable {
 enum HomeTab: Hashable {
     case shelf
     case discover
+    case sources
 }
 
 /// 底部栏占位。书架滚动区和发现页留出同样高度，栏本身叠在上面，推入阅读页时不再把导航栈撑高或压矮。
@@ -22,13 +23,12 @@ private enum HomeChrome {
     static let tabBarHeight: CGFloat = 64
 }
 
-/// 主页两栏：书架接着读，发现页浏览当前书源。
+/// 主页三栏：书架接着读，发现浏览书源内容，书源管理订阅与本地源。
 
 struct HomeShell: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tab = HomeTab.shelf
     @State private var shelfPath: [ShelfDestination] = []
-    /// 阅读页自己的明暗。推入过程中先保持书架的浅色，转场结束后再交给阅读页。
+    /// 阅读页是否正在接管窗口配色。
     @State private var readerOwnsScheme = false
 
     private var readerIsOpen: Bool {
@@ -53,6 +53,14 @@ struct HomeShell: View {
                         homeTabs
                     }
                 }
+                if tab == .sources {
+                    NavigationStack {
+                        SourceManagerView()
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        homeTabs
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if tab == .shelf {
@@ -63,7 +71,7 @@ struct HomeShell: View {
                     .accessibilityHidden(!shelfPath.isEmpty)
             }
         }
-        .background((tab == .discover ? Color.black : ShelfInk.paper).ignoresSafeArea())
+        .background(ShelfInk.paper.ignoresSafeArea())
         .preferredColorScheme(windowScheme)
         .onAppear(perform: openLaunchTab)
         .onChange(of: shelfPath) { _, _ in
@@ -71,49 +79,29 @@ struct HomeShell: View {
         }
     }
 
-    /// 阅读页自己决定明暗。发现页保持深色，书架保持暖纸色。
-    /// 推入阅读页的那一下先不改窗口配色，否则转场中途整窗换色，动画会顿一下。
+    /// 仅在阅读页打开时由阅读页接管明暗，其余页面返回 nil 跟随系统。
     private var windowScheme: ColorScheme? {
-        if tab == .discover { return .dark }
         if readerOwnsScheme { return nil }
-        return .light
+        return nil
     }
 
     private func syncReaderScheme() {
-        guard readerIsOpen else {
-            readerOwnsScheme = false
-            return
-        }
-        #if os(iOS) || os(visionOS)
-        let delay: Duration = reduceMotion ? .zero : .milliseconds(380)
-        #else
-        let delay: Duration = .zero
-        #endif
-        guard delay > .zero else {
-            readerOwnsScheme = true
-            return
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: delay)
-            if readerIsOpen {
-                readerOwnsScheme = true
-            }
-        }
+        readerOwnsScheme = readerIsOpen
     }
 
     private var homeTabs: some View {
         HStack(spacing: 0) {
             tabButton("书架", systemImage: "books.vertical", value: .shelf)
             tabButton("发现", systemImage: "safari", value: .discover)
+            tabButton("书源", systemImage: "square.stack.3d.up", value: .sources)
         }
         .padding(.top, 6)
         .padding(.bottom, 4)
-        .background(tab == .discover ? Color.black : ShelfInk.paper)
+        .background(ShelfInk.paper)
     }
 
     private func tabButton(_ title: String, systemImage: String, value: HomeTab) -> some View {
         let selected = tab == value
-        let idle = tab == .discover ? Color.white.opacity(0.55) : ShelfInk.secondary
         return Button {
             tab = value
         } label: {
@@ -125,7 +113,7 @@ struct HomeShell: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
-            .foregroundStyle(selected ? ShelfInk.accent : idle)
+            .foregroundStyle(selected ? ShelfInk.accent : ShelfInk.secondary)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -133,7 +121,7 @@ struct HomeShell: View {
 
     private func openLaunchTab() {
         if ProcessInfo.processInfo.arguments.contains("-openSources") {
-            tab = .discover
+            tab = .sources
         }
     }
 }
@@ -172,12 +160,59 @@ struct BookshelfView: View {
     @State private var updatingBookIDs: Set<UUID> = []
     @State private var showCacheManage = false
     @State private var didAutoCheck = false
+    @State private var selectedGroup: String?
+    @State private var isEditing = false
+    @State private var selectedBookIDs: Set<UUID> = []
+    @State private var showBatchDeleteConfirm = false
+    @State private var showNewGroupAlert = false
+    @State private var newGroupNameInput = ""
+    @State private var pendingGroupTargetBooks: [BookRecord] = []
 
     private var sort: ShelfSort { ShelfSort(rawValue: sortRaw) ?? .recent }
     private var showsGrid: Bool { layoutRaw != "list" }
 
+    private var availableGroups: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for book in books {
+            let trimmed = book.groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result.sorted { lhs, rhs in
+            if lhs == "默认" { return true }
+            if rhs == "默认" { return false }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
+    }
+
+    private var groupOptions: [String] {
+        var options = availableGroups
+        if !options.contains("默认") {
+            options.insert("默认", at: 0)
+        }
+        return options
+    }
+
+    private var selectedBooks: [BookRecord] {
+        books.filter { selectedBookIDs.contains($0.id) }
+    }
+
+    private var allVisibleSelected: Bool {
+        !visibleBooks.isEmpty && visibleBooks.allSatisfy { selectedBookIDs.contains($0.id) }
+    }
+
     private var visibleBooks: [BookRecord] {
-        books.sorted(by: sortBooks)
+        let filtered: [BookRecord]
+        if let selectedGroup, availableGroups.contains(selectedGroup) {
+            filtered = books.filter {
+                $0.groupName.trimmingCharacters(in: .whitespacesAndNewlines) == selectedGroup
+            }
+        } else {
+            filtered = books
+        }
+        return filtered.sorted(by: sortBooks)
     }
 
     private var resumeBook: BookRecord? {
@@ -188,28 +223,37 @@ struct BookshelfView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                shelfBar
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if let resumeBook {
-                            continueCard(resumeBook)
-                        }
-                        if visibleBooks.isEmpty {
-                            emptyState
-                        } else if showsGrid {
-                            grid
-                        } else {
-                            list
-                        }
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    shelfBar
+                    if !books.isEmpty && !availableGroups.isEmpty {
+                        groupStrip
                     }
-                    .padding(16)
-                    .padding(.bottom, HomeChrome.tabBarHeight)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            if !isEditing, let resumeBook {
+                                continueCard(resumeBook)
+                            }
+                            if visibleBooks.isEmpty {
+                                emptyState
+                            } else if showsGrid {
+                                grid
+                            } else {
+                                list
+                            }
+                        }
+                        .padding(16)
+                        .padding(.bottom, HomeChrome.tabBarHeight + (isEditing ? 64 : 0))
+                    }
+                    .refreshable {
+                        // 提示要等这次刷新返回之后再弹。刷新过程中弹 alert 会取消任务，转圈就停不住。
+                        let summary = await checkAllUpdates()
+                        presentNoticeAfterRefresh(summary)
+                    }
                 }
-                .refreshable {
-                    // 提示要等这次刷新返回之后再弹。刷新过程中弹 alert 会取消任务，转圈就停不住。
-                    let summary = await checkAllUpdates()
-                    presentNoticeAfterRefresh(summary)
+                if isEditing {
+                    batchEditBar
+                        .padding(.bottom, HomeChrome.tabBarHeight)
                 }
             }
             .background(ShelfInk.paper.ignoresSafeArea())
@@ -265,6 +309,40 @@ struct BookshelfView: View {
             Button("取消", role: .cancel) { pendingDelete = nil }
         } message: {
             Text(pendingDelete.map { "《\($0.title)》会从书架和本地文件里删除。" } ?? "")
+        }
+        .confirmationDialog(
+            "删除选中的 \(selectedBookIDs.count) 本书？",
+            isPresented: $showBatchDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                deleteSelectedBooks()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这些书籍会从书架和本地文件里删除。")
+        }
+        .alert("新建分组", isPresented: $showNewGroupAlert) {
+            TextField("分组名称", text: $newGroupNameInput)
+            Button("确定") {
+                let trimmed = newGroupNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    move(pendingGroupTargetBooks, toGroup: trimmed)
+                }
+                pendingGroupTargetBooks = []
+                newGroupNameInput = ""
+            }
+            Button("取消", role: .cancel) {
+                pendingGroupTargetBooks = []
+                newGroupNameInput = ""
+            }
+        } message: {
+            Text("请输入新的书架分组名称。")
+        }
+        .onChange(of: availableGroups) { _, groups in
+            if let selectedGroup, !groups.contains(selectedGroup) {
+                self.selectedGroup = nil
+            }
         }
         .sheet(isPresented: $showCacheManage) {
             CacheManageSheet()
@@ -344,61 +422,109 @@ struct BookshelfView: View {
     private var grid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 150), spacing: 16)], spacing: 18) {
             ForEach(visibleBooks, id: \.id) { book in
-                NavigationLink(value: ShelfDestination.book(book.id)) {
-                    BookCover(book: book)
-                        .overlay(alignment: .topTrailing) {
-                            updateBadge(book)
-                                .padding(6)
-                        }
+                if isEditing {
+                    Button {
+                        toggleSelection(book.id)
+                    } label: {
+                        gridCover(book)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(book.title)
+                } else {
+                    NavigationLink(value: ShelfDestination.book(book.id)) {
+                        gridCover(book)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(book.title)
+                    .contextMenu { bookMenu(book) }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(book.title)
-                .contextMenu { bookMenu(book) }
             }
         }
+    }
+
+    private func gridCover(_ book: BookRecord) -> some View {
+        BookCover(book: book)
+            .overlay(alignment: .topTrailing) {
+                if isEditing {
+                    selectionBadge(selectedBookIDs.contains(book.id))
+                        .padding(6)
+                } else {
+                    updateBadge(book)
+                        .padding(6)
+                }
+            }
     }
 
     private var list: some View {
         LazyVStack(spacing: 0) {
             ForEach(visibleBooks, id: \.id) { book in
-                NavigationLink(value: ShelfDestination.book(book.id)) {
-                    HStack(spacing: 12) {
-                        BookCover(book: book, compact: true)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(book.title)
-                                    .font(.headline)
-                                    .foregroundStyle(ShelfInk.ink)
-                                    .lineLimit(1)
-                                updateBadge(book)
-                                if book.isPinned {
-                                    Image(systemName: "pin.fill").font(.caption).foregroundStyle(ShelfInk.accent)
-                                }
-                            }
-                            Text(book.author.isEmpty ? "未知作者" : book.author)
-                                .font(.subheadline)
-                                .foregroundStyle(ShelfInk.secondary)
-                            Text(progressText(book))
-                                .font(.caption)
-                                .foregroundStyle(ShelfInk.secondary)
-                            if !book.currentChapterTitle.isEmpty {
-                                Text(book.currentChapterTitle)
-                                    .font(.caption)
-                                    .foregroundStyle(ShelfInk.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
+                if isEditing {
+                    Button {
+                        toggleSelection(book.id)
+                    } label: {
+                        listRow(book)
                     }
-                    .padding(.vertical, 10)
+                    .buttonStyle(.plain)
+                } else {
+                    NavigationLink(value: ShelfDestination.book(book.id)) {
+                        listRow(book)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { bookMenu(book) }
                 }
-                .buttonStyle(.plain)
-                .contextMenu { bookMenu(book) }
                 Rectangle()
                     .fill(ShelfInk.line)
                     .frame(height: 1)
             }
         }
+    }
+
+    private func listRow(_ book: BookRecord) -> some View {
+        HStack(spacing: 12) {
+            BookCover(book: book, compact: true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(book.title)
+                        .font(.headline)
+                        .foregroundStyle(ShelfInk.ink)
+                        .lineLimit(1)
+                    if !isEditing {
+                        updateBadge(book)
+                    }
+                    if book.isPinned {
+                        Image(systemName: "pin.fill").font(.caption).foregroundStyle(ShelfInk.accent)
+                    }
+                }
+                Text(book.author.isEmpty ? "未知作者" : book.author)
+                    .font(.subheadline)
+                    .foregroundStyle(ShelfInk.secondary)
+                Text(progressText(book))
+                    .font(.caption)
+                    .foregroundStyle(ShelfInk.secondary)
+                if !book.currentChapterTitle.isEmpty {
+                    Text(book.currentChapterTitle)
+                        .font(.caption)
+                        .foregroundStyle(ShelfInk.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if isEditing {
+                selectionBadge(selectedBookIDs.contains(book.id))
+            }
+        }
+        .padding(.vertical, 10)
+    }
+
+    private func selectionBadge(_ selected: Bool) -> some View {
+        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 22))
+            .foregroundStyle(selected ? ShelfInk.accent : ShelfInk.secondary)
+            .background(
+                Circle()
+                    .fill(ShelfInk.card.opacity(0.92))
+                    .padding(2)
+            )
     }
 
     private var emptyState: some View {
@@ -428,23 +554,130 @@ struct BookshelfView: View {
         HStack(spacing: 0) {
             shelfMenu
             Spacer(minLength: 0)
-            Button(action: openSearch) {
-                Image(systemName: "magnifyingglass")
-                    .frame(width: 44, height: 44)
+            if !books.isEmpty {
+                Button(isEditing ? "完成" : "管理") {
+                    toggleEditing()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isEditing ? ShelfInk.accent : ShelfInk.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 44)
             }
-            .accessibilityLabel("搜索书名或作者")
-            Button {
-                importingText = true
-            } label: {
-                Image(systemName: "plus")
-                    .frame(width: 44, height: 44)
+            if !isEditing {
+                Button(action: openSearch) {
+                    Image(systemName: "magnifyingglass")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("搜索书名或作者")
+                Button {
+                    importingText = true
+                } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("导入书籍")
             }
-            .accessibilityLabel("导入书籍")
         }
         .font(.system(size: 20, weight: .semibold))
         .foregroundStyle(ShelfInk.ink)
         .padding(.horizontal, 8)
         .padding(.top, 4)
+    }
+
+    private var groupStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                groupChip(title: "全部", isSelected: selectedGroup == nil) {
+                    selectedGroup = nil
+                }
+                ForEach(availableGroups, id: \.self) { group in
+                    groupChip(title: group, isSelected: selectedGroup == group) {
+                        selectedGroup = group
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func groupChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(isSelected ? ShelfInk.accent : ShelfInk.chip, in: Capsule())
+                .foregroundStyle(isSelected ? ShelfInk.paper : ShelfInk.ink)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var batchEditBar: some View {
+        HStack(spacing: 0) {
+            Button {
+                toggleSelectAllVisible()
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: allVisibleSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18))
+                    Text(allVisibleSelected ? "取消全选" : "全选")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .foregroundStyle(ShelfInk.ink)
+
+            Button {
+                togglePinSelected()
+            } label: {
+                let allPinned = !selectedBooks.isEmpty && selectedBooks.allSatisfy(\.isPinned)
+                VStack(spacing: 3) {
+                    Image(systemName: allPinned ? "pin.slash" : "pin")
+                        .font(.system(size: 18))
+                    Text(allPinned ? "取消置顶" : "置顶")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(selectedBookIDs.isEmpty)
+            .foregroundStyle(selectedBookIDs.isEmpty ? ShelfInk.secondary : ShelfInk.ink)
+
+            Menu {
+                groupMenuItems(for: selectedBooks)
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 18))
+                    Text("移至分组")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(selectedBookIDs.isEmpty)
+            .foregroundStyle(selectedBookIDs.isEmpty ? ShelfInk.secondary : ShelfInk.ink)
+
+            Button(role: .destructive) {
+                showBatchDeleteConfirm = true
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 18))
+                    Text("删除")
+                        .font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(selectedBookIDs.isEmpty)
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 10)
+        .background(ShelfInk.card)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ShelfInk.line)
+                .frame(height: 1)
+        }
     }
 
     private var shelfMenu: some View {
@@ -540,7 +773,92 @@ struct BookshelfView: View {
         } label: {
             Label(book.isPinned ? "取消置顶" : "置顶", systemImage: book.isPinned ? "pin.slash" : "pin")
         }
+        Menu {
+            groupMenuItems(for: [book])
+        } label: {
+            Label("移至分组", systemImage: "folder")
+        }
         Button("删除", role: .destructive) { pendingDelete = book }
+    }
+
+    @ViewBuilder
+    private func groupMenuItems(for targetBooks: [BookRecord]) -> some View {
+        ForEach(groupOptions, id: \.self) { group in
+            Button {
+                move(targetBooks, toGroup: group)
+            } label: {
+                if targetBooks.count == 1,
+                   targetBooks[0].groupName.trimmingCharacters(in: .whitespacesAndNewlines) == group {
+                    Label(group, systemImage: "checkmark")
+                } else {
+                    Text(group)
+                }
+            }
+        }
+        Divider()
+        Button {
+            pendingGroupTargetBooks = targetBooks
+            newGroupNameInput = ""
+            showNewGroupAlert = true
+        } label: {
+            Label("新建分组…", systemImage: "folder.badge.plus")
+        }
+    }
+
+    private func toggleEditing() {
+        isEditing.toggle()
+        if !isEditing {
+            selectedBookIDs.removeAll()
+        }
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        if selectedBookIDs.contains(id) {
+            selectedBookIDs.remove(id)
+        } else {
+            selectedBookIDs.insert(id)
+        }
+    }
+
+    private func toggleSelectAllVisible() {
+        if allVisibleSelected {
+            for book in visibleBooks {
+                selectedBookIDs.remove(book.id)
+            }
+        } else {
+            for book in visibleBooks {
+                selectedBookIDs.insert(book.id)
+            }
+        }
+    }
+
+    private func togglePinSelected() {
+        let targets = selectedBooks
+        guard !targets.isEmpty else { return }
+        let shouldPin = !targets.allSatisfy(\.isPinned)
+        for book in targets {
+            book.isPinned = shouldPin
+        }
+        try? modelContext.save()
+    }
+
+    private func move(_ targetBooks: [BookRecord], toGroup group: String) {
+        guard !targetBooks.isEmpty else { return }
+        for book in targetBooks {
+            book.groupName = group
+        }
+        try? modelContext.save()
+    }
+
+    private func deleteSelectedBooks() {
+        let targets = selectedBooks
+        for book in targets {
+            try? BookLibrary.delete(book, context: modelContext)
+            selectedBookIDs.remove(book.id)
+        }
+        if books.isEmpty {
+            isEditing = false
+        }
     }
 
     /// 更新角标：在线书检查出有新章节时显示。
@@ -809,13 +1127,30 @@ struct BookshelfView: View {
 }
 
 enum ShelfInk {
-    static let paper = Color(red: 0.965, green: 0.945, blue: 0.906)
-    static let card = Color(red: 0.995, green: 0.988, blue: 0.972)
-    static let chip = Color(red: 0.910, green: 0.870, blue: 0.800)
-    static let ink = Color(red: 0.173, green: 0.141, blue: 0.086)
-    static let secondary = Color(red: 0.40, green: 0.33, blue: 0.25)
-    static let accent = Color(red: 0.45, green: 0.28, blue: 0.16)
-    static let line = Color(red: 0.173, green: 0.141, blue: 0.086).opacity(0.10)
+    private static func dynamic(
+        light: (CGFloat, CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat, CGFloat)
+    ) -> Color {
+        #if os(iOS) || os(visionOS)
+        Color(uiColor: UIColor { traits in
+            let c = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: c.0, green: c.1, blue: c.2, alpha: c.3)
+        })
+        #elseif os(macOS)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let c = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        })
+        #endif
+    }
+
+    static let paper = dynamic(light: (0.965, 0.945, 0.906, 1), dark: (0.08, 0.08, 0.09, 1))
+    static let card = dynamic(light: (0.995, 0.988, 0.972, 1), dark: (0.12, 0.12, 0.14, 1))
+    static let chip = dynamic(light: (0.910, 0.870, 0.800, 1), dark: (0.17, 0.17, 0.20, 1))
+    static let ink = dynamic(light: (0.173, 0.141, 0.086, 1), dark: (0.93, 0.92, 0.89, 1))
+    static let secondary = dynamic(light: (0.40, 0.33, 0.25, 1), dark: (0.62, 0.60, 0.56, 1))
+    static let accent = dynamic(light: (0.45, 0.28, 0.16, 1), dark: (0.83, 0.61, 0.42, 1))
+    static let line = dynamic(light: (0.173, 0.141, 0.086, 0.10), dark: (1, 1, 1, 0.10))
 }
 
 struct BookCover: View {
@@ -1124,10 +1459,13 @@ struct CacheManageSheet: View {
                     total += size
                 }
             }
+            let finalMap = map
+            let finalTotal = total
+            let finalCached = cached
             await MainActor.run {
-                sizes = map
-                totalSize = total
-                cachedBookIDs = cached
+                sizes = finalMap
+                totalSize = finalTotal
+                cachedBookIDs = finalCached
             }
         }
     }

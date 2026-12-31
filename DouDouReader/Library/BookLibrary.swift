@@ -535,6 +535,7 @@ enum BookLibrary {
         chapters: [RemoteChapterRef],
         openingBody: String = "",
         coverURL: String = "",
+        openingIndex: Int = 0,
         context: ModelContext
     ) throws -> ImportedBook {
         let resolvedCover = coverURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -552,6 +553,7 @@ enum BookLibrary {
         let metaAuthor = BookMetadata.author(in: text)
         let author = listedAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedAuthor = author.isEmpty || author == "未知作者" ? metaAuthor : author
+        let safeIndex = chapters.indices.contains(openingIndex) ? openingIndex : 0
         if let existing = existingOnline(title: title, author: resolvedAuthor, context: context) {
             try adoptSource(
                 existing,
@@ -561,6 +563,7 @@ enum BookLibrary {
                 remoteSourceID: remoteSourceID,
                 chapters: chapters,
                 openingBody: body,
+                openingIndex: safeIndex > 0 ? safeIndex : nil,
                 context: context
             )
             return ImportedBook(book: existing, isNew: false)
@@ -568,12 +571,14 @@ enum BookLibrary {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !body.isEmpty else {
             throw ImportError.empty
         }
-        let openingTitle = chapters.first?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let openingTitle = chapters.indices.contains(safeIndex)
+            ? chapters[safeIndex].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
         let stored: [StoredChapter]
         let fileText: String
         if !body.isEmpty {
             let chapterTitle = (openingTitle?.isEmpty == false) ? openingTitle! : title
-            stored = [StoredChapter(index: 0, title: chapterTitle, body: body)]
+            stored = [StoredChapter(index: safeIndex, title: chapterTitle, body: body)]
             fileText = StoredChapters.assemble(stored)
         } else {
             stored = []
@@ -596,6 +601,11 @@ enum BookLibrary {
         book.remoteSourceID = remoteSourceID
         book.remoteChapterList = RemoteChapterList.encode(chapters)
         book.loadedChapterCount = stored.isEmpty ? min(1, chapters.count) : stored.count
+        if safeIndex > 0, let firstStored = stored.first {
+            book.chapterIndex = safeIndex
+            book.currentChapterTitle = firstStored.title
+            book.utf16Offset = 0
+        }
         context.insert(book)
         try context.save()
         return ImportedBook(book: book, isNew: true)

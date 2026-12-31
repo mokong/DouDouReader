@@ -26,6 +26,7 @@ private nonisolated struct PreparedBook: Sendable {
     var startOffset: Int
     var isRemote: Bool
     var remoteTitles: [String]
+    var remoteChapters: [RemoteChapterRef]
     var correctedChapterList: String?
     var progress: BookProgressPatch?
     var migratedChapterCount: Int?
@@ -45,6 +46,7 @@ private nonisolated enum BookOpenPreparation {
                 startOffset: snapshot.utf16Offset,
                 isRemote: false,
                 remoteTitles: [],
+                remoteChapters: [],
                 correctedChapterList: nil,
                 progress: nil,
                 migratedChapterCount: nil
@@ -96,6 +98,7 @@ private nonisolated enum BookOpenPreparation {
             startOffset: start,
             isRemote: true,
             remoteTitles: remoteChapters.map(\.title),
+            remoteChapters: remoteChapters,
             correctedChapterList: corrected,
             progress: progress,
             migratedChapterCount: migratedCount
@@ -139,6 +142,8 @@ struct ReaderScreen: View {
     @State private var loadError: String?
     @State private var showCatalog = false
     @State private var remoteChapterTitles: [String] = []
+    @State private var cachedRemoteChapters: [RemoteChapterRef] = []
+    @State private var lastCatalogRefreshAt: Date?
     @State private var catalogStatus: String?
     @State private var catalogError: String?
     @State private var catalogRefreshNote: String?
@@ -175,6 +180,9 @@ struct ReaderScreen: View {
     @State private var brightnessGestureActive = false
     @State private var startBrightness: Double = 1.0
     @State private var brightnessHUDTask: Task<Void, Never>?
+    #if os(iOS)
+    @State private var savedSystemBrightness: CGFloat?
+    #endif
     /// 朗读被音频会话中断（来电/其他 App 抢占）后弹出的确认窗：继续朗读 / 退出朗读。
     @State private var showSpeechInterruptionAlert = false
     @State private var progressSaver: ProgressSaver?
@@ -208,6 +216,16 @@ struct ReaderScreen: View {
         .toolbar(.hidden, for: .navigationBar)
         #endif
         .task { await openBookForAppearance() }
+        .onAppear {
+            #if os(iOS)
+            if savedSystemBrightness == nil {
+                savedSystemBrightness = Self.activeScreen?.brightness
+            }
+            if !settings.followSystemBrightness {
+                Self.activeScreen?.brightness = CGFloat(settings.brightness)
+            }
+            #endif
+        }
         .onDisappear {
             engine?.stopActivities()
             progressSaver?.flush()
@@ -215,7 +233,32 @@ struct ReaderScreen: View {
             cacheGeneration += 1
             cacheTask?.cancel()
             brightnessHUDTask?.cancel()
+            #if os(iOS)
+            if let saved = savedSystemBrightness {
+                Self.activeScreen?.brightness = saved
+                savedSystemBrightness = nil
+            }
+            #endif
         }
+        #if os(iOS)
+        .onChange(of: settings.brightness) { _, newValue in
+            if !settings.followSystemBrightness {
+                Self.activeScreen?.brightness = CGFloat(newValue)
+            }
+        }
+        .onChange(of: settings.followSystemBrightness) { _, follow in
+            if follow {
+                if let saved = savedSystemBrightness {
+                    Self.activeScreen?.brightness = saved
+                }
+            } else {
+                if savedSystemBrightness == nil {
+                    savedSystemBrightness = Self.activeScreen?.brightness
+                }
+                Self.activeScreen?.brightness = CGFloat(settings.brightness)
+            }
+        }
+        #endif
         .onChange(of: scenePhase) { _, phase in
             // 退到后台可能被系统直接杀掉，onDisappear 不一定会来，这里补一次落盘。
             if phase != .active { progressSaver?.flush() }
@@ -243,8 +286,10 @@ struct ReaderScreen: View {
                 pageBody(engine, theme: theme, safeTop: safeTop, safeBottom: safeBottom)
                 pageWidgets(engine, theme: theme, placement: placement, safeTop: safeTop, safeBottom: safeBottom)
                     .allowsHitTesting(false)
+                #if !os(iOS)
                 Color.black.opacity(1 - settings.brightness)
                     .allowsHitTesting(false)
+                #endif
             }
             .overlay {
                 if engine.isChapterLoadFailed || engine.showEndActions {
@@ -340,7 +385,7 @@ struct ReaderScreen: View {
                     presentSourceSwitch(preferring: title)
                 },
                 onRefresh: {
-                    Task { await refreshReadingCatalog(engine: engine, announceFailure: true) }
+                    Task { await refreshReadingCatalog(engine: engine, announceFailure: true, force: true) }
                 }
             )
             #if os(iOS) || os(visionOS)
@@ -410,7 +455,10 @@ struct ReaderScreen: View {
                 currentSourceID: book.remoteSourceID,
                 currentBookID: book.remoteBookID,
                 currentSourceName: currentSourceName ?? "当前书源",
-                currentLatestChapter: RemoteChapterList.normalizedAscending(RemoteChapterList.decode(book.remoteChapterList)).last?.title ?? "",
+                currentLatestChapter: (!cachedRemoteChapters.isEmpty
+                    ? cachedRemoteChapters
+                    : RemoteChapterList.normalizedAscending(RemoteChapterList.decode(book.remoteChapterList))
+                ).last?.title ?? "",
                 onSelect: { source, hit in
                     await switchSource(to: source, hit: hit)
                 }
@@ -847,6 +895,7 @@ struct ReaderScreen: View {
                         if target == scrubOriginalIndex {
                             scrubOriginalIndex = nil
                         }
+                        lightImpactFeedback()
                         moveToChapter(target, engine: engine)
                     }
                 }
@@ -900,7 +949,18 @@ struct ReaderScreen: View {
                     .onChanged { value in
                         if !brightnessGestureActive {
                             brightnessGestureActive = true
+                            #if os(iOS)
+                            if settings.followSystemBrightness {
+                                startBrightness = Double(Self.activeScreen?.brightness ?? CGFloat(settings.brightness))
+                            } else {
+                                startBrightness = settings.brightness
+                            }
+                            #else
                             startBrightness = settings.brightness
+                            #endif
+                        }
+                        if settings.followSystemBrightness {
+                            settings.followSystemBrightness = false
                         }
                         brightnessHUDTask?.cancel()
                         let delta = -Double(value.translation.height / max(screenHeight * 0.55, 1))
@@ -1048,6 +1108,7 @@ struct ReaderScreen: View {
     }
 
     private func toggleNight() {
+        lightImpactFeedback()
         if settings.themeID == "night" {
             settings.themeID = settings.dayThemeID == "night" ? "paper" : settings.dayThemeID
         } else {
@@ -1083,6 +1144,7 @@ struct ReaderScreen: View {
     }
 
     private func stepChapter(_ delta: Int, engine: ReaderEngine) {
+        lightImpactFeedback()
         scrubOriginalIndex = nil
         let count = scrubCount(engine)
         guard count > 0 else { return }
@@ -1128,6 +1190,7 @@ struct ReaderScreen: View {
         cacheStatus = "已缓存 \(cachedCount) / \(total) 章"
         cacheTask = Task { @MainActor in
             var done = cachedCount
+            var failed = 0
             await withTaskGroup(of: Int?.self) { group in
                 for _ in 0..<4 {
                     group.addTask { [walker] in
@@ -1151,14 +1214,8 @@ struct ReaderScreen: View {
                     guard !Task.isCancelled, generation == self.cacheGeneration else { break }
                     guard let result else { continue }
                     if result < 0 {
-                        group.cancelAll()
-                        self.cacheRunning = false
-                        self.cacheStatus = "有章节下载失败，已停止"
-                        self.book.loadedChapterCount = engine.chapters.count
-                        self.book.totalUTF16 = engine.totalUTF16
-                        self.book.contentHash = BookLibrary.hash(engine.source)
-                        try? self.modelContext.save()
-                        return
+                        failed += 1
+                        continue
                     }
                     done += 1
                     self.cacheFraction = total > 0 ? Double(done) / Double(total) : 0
@@ -1172,7 +1229,11 @@ struct ReaderScreen: View {
             }
             guard generation == self.cacheGeneration else { return }
             self.cacheRunning = false
-            self.cacheStatus = self.cacheFraction >= 1 ? "全本缓存完成" : "缓存已停止"
+            if failed > 0 {
+                self.cacheStatus = "缓存完成：成功 \(done) 章，\(failed) 章失败（可再次点击补缓）"
+            } else {
+                self.cacheStatus = self.cacheFraction >= 1 ? "全本缓存完成" : "缓存已停止"
+            }
             self.book.loadedChapterCount = engine.chapters.count
             self.book.totalUTF16 = engine.totalUTF16
             self.book.contentHash = BookLibrary.hash(engine.source)
@@ -1213,14 +1274,8 @@ struct ReaderScreen: View {
         }
     }
 
-    /// 导航推入大约 0.35 秒。这段时间只留底色，读文件放在后台，转场结束后再挂阅读器。
-    private var pushHold: Duration {
-        #if os(iOS) || os(visionOS)
-        reduceMotion ? .zero : .milliseconds(380)
-        #else
-        .zero
-        #endif
-    }
+    /// 后台准备完立刻挂入阅读器，不再强制空白等待。
+    private var pushHold: Duration { .zero }
 
     private func openBookForAppearance() async {
         guard engine == nil else { return }
@@ -1248,7 +1303,7 @@ struct ReaderScreen: View {
             return
         }
         let spinner = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(16))
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, self.engine == nil, self.loadError == nil else { return }
             self.showOpeningSpinner = true
         }
@@ -1279,6 +1334,7 @@ struct ReaderScreen: View {
             try? modelContext.save()
         }
         remoteChapterTitles = prepared.remoteTitles
+        cachedRemoteChapters = prepared.remoteChapters
         let created = ReaderEngine(
             preparedText: prepared.text,
             chapters: prepared.chapters,
@@ -1324,9 +1380,10 @@ struct ReaderScreen: View {
     }
 
     private func selectCatalogChapter(_ index: Int, engine: ReaderEngine) {
+        lightImpactFeedback()
         catalogGeneration += 1
         let generation = catalogGeneration
-        let remote = RemoteChapterList.decode(book.remoteChapterList)
+        let remote = resolveRemoteChapters()
         if remote.isEmpty {
             engine.jump(to: index)
             showCatalog = false
@@ -1364,11 +1421,16 @@ struct ReaderScreen: View {
     }
 
     /// 打开目录时向当前书源再拉一次。失败时继续用已经保存的目录。
-    private func refreshReadingCatalog(engine: ReaderEngine, announceFailure: Bool) async {
+    private func refreshReadingCatalog(engine: ReaderEngine, announceFailure: Bool, force: Bool = false) async {
         guard engine.remoteChapterCount > 0,
               !book.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if !force && !announceFailure,
+           let last = lastCatalogRefreshAt,
+           Date().timeIntervalSince(last) < 300 {
+            return
+        }
         catalogRefreshNote = "正在更新目录"
-        let oldList = RemoteChapterList.decode(book.remoteChapterList)
+        let oldList = resolveRemoteChapters()
         do {
             let records = (try? modelContext.fetch(FetchDescriptor<SourceRecord>())) ?? []
             guard let item = BookSourceLibrary.switchable(records: records).first(where: { $0.id == book.remoteSourceID }),
@@ -1376,9 +1438,11 @@ struct ReaderScreen: View {
                 throw SourceError.unreachable
             }
             let toc = try await catalog.fetchTOC(bookID: book.remoteBookID)
+            lastCatalogRefreshAt = Date()
             guard showCatalog else { return }
             if let aligned = RemoteChapterList.alignedRefresh(old: oldList, new: toc.chapters) {
                 book.remoteChapterList = RemoteChapterList.encode(aligned)
+                cachedRemoteChapters = aligned
                 remoteChapterTitles = aligned.map(\.title)
                 engine.remoteChapterCount = aligned.count
                 try? modelContext.save()
@@ -1391,6 +1455,7 @@ struct ReaderScreen: View {
                 items = StoredChapters.remap(items, onto: fresh)
                 try? StoredChapters.save(fileName: book.fileName, chapters: items)
                 book.remoteChapterList = RemoteChapterList.encode(fresh)
+                cachedRemoteChapters = fresh
                 book.loadedChapterCount = items.count
                 try? modelContext.save()
                 await reloadReader()
@@ -1410,7 +1475,7 @@ struct ReaderScreen: View {
             engine.catalogRefreshing = false
             return
         }
-        let oldList = RemoteChapterList.decode(book.remoteChapterList)
+        let oldList = resolveRemoteChapters()
         do {
             let records = (try? modelContext.fetch(FetchDescriptor<SourceRecord>())) ?? []
             guard let item = BookSourceLibrary.switchable(records: records).first(where: { $0.id == book.remoteSourceID }),
@@ -1423,6 +1488,7 @@ struct ReaderScreen: View {
             let outcome = BookUpdateComparison.compare(local: RemoteChapterList.normalizedAscending(oldList), remote: fresh)
             // 落库最新目录，刷新阅读器已知总章数。
             book.remoteChapterList = RemoteChapterList.encode(fresh)
+            cachedRemoteChapters = fresh
             remoteChapterTitles = fresh.map(\.title)
             engine.remoteChapterCount = fresh.count
             try? modelContext.save()
@@ -1452,7 +1518,7 @@ struct ReaderScreen: View {
         let chapterIndex = engine.position.chapterIndex
         guard engine.chapters.indices.contains(chapterIndex) else { return }
         let currentRemote = engine.chapters[chapterIndex].remoteIndex
-        let remoteList = RemoteChapterList.decode(book.remoteChapterList)
+        let remoteList = resolveRemoteChapters()
         guard !remoteList.isEmpty else { return }
 
         // 优先预取当前阅读章的下一章 (currentRemote + 1)，若已存在则继续预取下一章 (currentRemote + 2)，保证平滑缓冲区
@@ -1530,7 +1596,7 @@ struct ReaderScreen: View {
         }
         if Task.isCancelled { return false }
         if let generation, generation != catalogGeneration { return false }
-        let chapters = RemoteChapterList.decode(book.remoteChapterList)
+        let chapters = resolveRemoteChapters()
         guard chapters.indices.contains(index) else {
             guard reportFailure else { return false }
             if generation != nil { catalogError = "后面没有更多章节" }
@@ -1696,7 +1762,7 @@ struct ReaderScreen: View {
 
     private func failedChapterTitle(_ engine: ReaderEngine) -> String {
         if let remote = engine.position.boundaryRemote {
-            let chapters = RemoteChapterList.decode(book.remoteChapterList)
+            let chapters = resolveRemoteChapters()
             if chapters.indices.contains(remote) {
                 let title = chapters[remote].title.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !title.isEmpty { return title }
@@ -1715,13 +1781,16 @@ struct ReaderScreen: View {
             let toc = try await catalog.fetchTOC(bookID: hit.id)
             let chapters = RemoteChapterList.normalizedAscending(toc.chapters)
             guard !chapters.isEmpty else { return "这个书源没有目录" }
+            let titles = chapters.map(\.title)
             let index: Int
             if wanted.isEmpty {
                 index = 0
-            } else if let matched = ChapterMatching.confidentMatch(wantedTitle: wanted, in: chapters.map(\.title)) {
+            } else if let matched = ChapterMatching.confidentMatch(wantedTitle: wanted, in: titles) {
                 index = matched
+            } else if let fuzzy = ChapterMatching.bestMatch(wantedTitle: wanted, in: titles) {
+                index = fuzzy
             } else {
-                return "这个书源的目录里没有当前章节"
+                index = min(max(book.chapterIndex, 0), chapters.count - 1)
             }
             let body = try await catalog.fetchChapterText(url: chapters[index].url)
             guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1764,6 +1833,7 @@ struct ReaderScreen: View {
         engine = nil
         cachedCatalog = nil
         cachedCatalogSourceID = nil
+        lastCatalogRefreshAt = nil
         prefetchedRemoteIndices.removeAll()
         let snapshot = BookOpenSnapshot(
             fileName: book.fileName,
@@ -1784,7 +1854,7 @@ struct ReaderScreen: View {
 
     /// 换源后使用 ChapterMatching 模糊匹配（支持中英数字、括号过滤、核心相似度），保持原来阅读位置
     private func land(on title: String, engine: ReaderEngine) async -> Bool {
-        let chapters = RemoteChapterList.decode(book.remoteChapterList)
+        let chapters = resolveRemoteChapters()
         guard !chapters.isEmpty else { return true }
         guard let index = ChapterMatching.bestMatch(wantedTitle: title, in: chapters.map(\.title)) else {
             return true
@@ -1795,6 +1865,27 @@ struct ReaderScreen: View {
         }
         return await loadRemoteChapter(index, into: engine, jumpAfter: true)
     }
+
+    private func resolveRemoteChapters() -> [RemoteChapterRef] {
+        if cachedRemoteChapters.isEmpty && !book.remoteChapterList.isEmpty {
+            cachedRemoteChapters = RemoteChapterList.decode(book.remoteChapterList)
+        }
+        return cachedRemoteChapters
+    }
+
+    private func lightImpactFeedback() {
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+    }
+
+    #if os(iOS)
+    private static var activeScreen: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.screen
+    }
+    #endif
 
     private func sync(_ engine: ReaderEngine) {
         engine.applySettings(settings, interfaceDark: deviceColorScheme == .dark)

@@ -106,6 +106,22 @@ enum SpeechReadMode: Int, Codable, CaseIterable, Identifiable {
     }
 }
 
+nonisolated enum TapZoneMode: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case standard = 0
+    case oneHandRight = 1
+    case fullNext = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: "标准"
+        case .oneHandRight: "单手"
+        case .fullNext: "全屏下翻"
+        }
+    }
+}
+
 nonisolated struct LayoutSnapshot: Equatable, Hashable, Sendable {
     var fontName: String
     var fontSize: Double
@@ -147,6 +163,8 @@ final class ReaderSettingsStore {
     var pageModeRaw: String = PageTurnMode.curl.rawValue { didSet { persist() } }
     var scriptRaw: Int = 0 { didSet { persist() } }
     var brightness: Double = 1 { didSet { persist() } }
+    var followSystemBrightness: Bool = true { didSet { persist() } }
+    var tapZoneModeRaw: Int = TapZoneMode.standard.rawValue { didSet { persist() } }
     var keepScreenOn: Bool = false { didSet { persist() } }
     var showTime: Bool = true { didSet { persist() } }
     var showBattery: Bool = true { didSet { persist() } }
@@ -192,6 +210,11 @@ final class ReaderSettingsStore {
         set { speechModeRaw = newValue.rawValue }
     }
 
+    var tapZoneMode: TapZoneMode {
+        get { TapZoneMode(rawValue: tapZoneModeRaw) ?? .standard }
+        set { tapZoneModeRaw = newValue.rawValue }
+    }
+
     var showsHeader: Bool { showTime || showBattery || showChapterTitle }
     var showsFooter: Bool { showPageProgress || showBookPercent }
 
@@ -220,6 +243,8 @@ final class ReaderSettingsStore {
             pageModeRaw = stored.pageModeRaw
             scriptRaw = stored.scriptRaw
             brightness = stored.brightness
+            followSystemBrightness = stored.followSystemBrightness
+            tapZoneModeRaw = stored.tapZoneModeRaw
             keepScreenOn = stored.keepScreenOn
             showTime = stored.showTime
             showBattery = stored.showBattery
@@ -378,6 +403,8 @@ final class ReaderSettingsStore {
         var pageModeRaw: String
         var scriptRaw: Int
         var brightness: Double
+        var followSystemBrightness: Bool
+        var tapZoneModeRaw: Int
         var keepScreenOn: Bool
         var showTime: Bool
         var showBattery: Bool
@@ -408,6 +435,8 @@ final class ReaderSettingsStore {
             pageModeRaw = store.pageModeRaw
             scriptRaw = store.scriptRaw
             brightness = store.brightness
+            followSystemBrightness = store.followSystemBrightness
+            tapZoneModeRaw = store.tapZoneModeRaw
             keepScreenOn = store.keepScreenOn
             showTime = store.showTime
             showBattery = store.showBattery
@@ -440,6 +469,8 @@ final class ReaderSettingsStore {
             pageModeRaw = try c.decodeIfPresent(String.self, forKey: .pageModeRaw) ?? PageTurnMode.curl.rawValue
             scriptRaw = try c.decodeIfPresent(Int.self, forKey: .scriptRaw) ?? 0
             brightness = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 1
+            followSystemBrightness = try c.decodeIfPresent(Bool.self, forKey: .followSystemBrightness) ?? true
+            tapZoneModeRaw = try c.decodeIfPresent(Int.self, forKey: .tapZoneModeRaw) ?? 0
             keepScreenOn = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? false
             showTime = try c.decodeIfPresent(Bool.self, forKey: .showTime) ?? true
             showBattery = try c.decodeIfPresent(Bool.self, forKey: .showBattery) ?? true

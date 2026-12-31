@@ -1,6 +1,59 @@
 import Foundation
 import JavaScriptCore
 
+/// 线程安全的 `JSContext` 对象池，避免高频规则解析时反复创建虚拟机与注入 polyfill。
+nonisolated final class JSContextPool: @unchecked Sendable {
+    static let shared = JSContextPool()
+
+    private let lock = NSLock()
+    private var pool: [JSContext] = []
+    private let maxCount = 6
+
+    private static let polyfillScript = """
+    var console = { log: function() {} };
+    function atob(str) {
+        try {
+            return decodeURIComponent(escape(globalThis.atob ? globalThis.atob(str) : str));
+        } catch(e) {
+            return str;
+        }
+    }
+    function btoa(str) {
+        try {
+            return globalThis.btoa ? globalThis.btoa(unescape(encodeURIComponent(str))) : str;
+        } catch(e) {
+            return str;
+        }
+    }
+    """
+
+    private init() {}
+
+    func borrow() -> JSContext? {
+        lock.lock()
+        let cached = pool.popLast()
+        lock.unlock()
+        if let cached {
+            return cached
+        }
+        guard let context = JSContext() else { return nil }
+        context.evaluateScript(Self.polyfillScript)
+        return context
+    }
+
+    func giveBack(_ context: JSContext) {
+        let undefined = JSValue(undefinedIn: context)
+        for key in ["result", "results", "baseUrl", "config", "params", "host"] {
+            context.setObject(undefined, forKeyedSubscript: key as NSString)
+        }
+        lock.lock()
+        if pool.count < maxCount {
+            pool.append(context)
+        }
+        lock.unlock()
+    }
+}
+
 /// 支持阅读 3.0 与香色闺阁规则中的 @js: 动态执行与解密
 nonisolated enum RuleJSEvaluator {
     static func evaluate(
@@ -11,28 +64,11 @@ nonisolated enum RuleJSEvaluator {
     ) -> [String] {
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return input }
-        guard let context = JSContext() else {
+        guard let context = JSContextPool.shared.borrow() else {
             if let literal = extractJSLiteral(trimmed) { return [literal] }
             return input
         }
-
-        context.evaluateScript("""
-        var console = { log: function() {} };
-        function atob(str) {
-            try {
-                return decodeURIComponent(escape(globalThis.atob ? globalThis.atob(str) : str));
-            } catch(e) {
-                return str;
-            }
-        }
-        function btoa(str) {
-            try {
-                return globalThis.btoa ? globalThis.btoa(unescape(encodeURIComponent(str))) : str;
-            } catch(e) {
-                return str;
-            }
-        }
-        """)
+        defer { JSContextPool.shared.giveBack(context) }
 
         let joined = input.joined(separator: "\n")
         context.setObject(joined, forKeyedSubscript: "result" as NSString)
@@ -75,25 +111,9 @@ nonisolated enum RuleJSEvaluator {
     /// 执行香色 `requestInfo` 脚本。注入 `config` / `params`，返回字符串或请求对象。
     static func evaluateRequest(script: String, params: XiangSeRequestParams) -> Any? {
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let context = JSContext() else { return nil }
+        guard !trimmed.isEmpty, let context = JSContextPool.shared.borrow() else { return nil }
+        defer { JSContextPool.shared.giveBack(context) }
 
-        context.evaluateScript("""
-        var console = { log: function() {} };
-        function atob(str) {
-            try {
-                return decodeURIComponent(escape(globalThis.atob ? globalThis.atob(str) : str));
-            } catch(e) {
-                return str;
-            }
-        }
-        function btoa(str) {
-            try {
-                return globalThis.btoa ? globalThis.btoa(unescape(encodeURIComponent(str))) : str;
-            } catch(e) {
-                return str;
-            }
-        }
-        """)
         let host = URL(string: params.sourceURL)?.host ?? params.sourceURL
         // 香色脚本里 `config.host` 通常是书源根地址，例如 `config.host + "/api/..."`。
         let config: [String: Any] = [
@@ -142,7 +162,9 @@ nonisolated enum RuleJSEvaluator {
         params: XiangSeRequestParams
     ) -> Any? {
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let context = JSContext() else { return nil }
+        guard !trimmed.isEmpty, let context = JSContextPool.shared.borrow() else { return nil }
+        defer { JSContextPool.shared.giveBack(context) }
+
         context.setObject(input, forKeyedSubscript: "result" as NSString)
         context.setObject([input], forKeyedSubscript: "results" as NSString)
         context.setObject(baseURL, forKeyedSubscript: "baseUrl" as NSString)

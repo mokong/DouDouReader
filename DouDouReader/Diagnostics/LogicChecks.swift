@@ -64,6 +64,7 @@ enum LogicChecks {
         checkXiangSeRuntime(&errors)
         checkXiangSeFollowups(&errors)
         checkReadingPageCatalogAndSwitch(&errors)
+        checkXiangSeExperienceUpgrades(&errors)
         if BookLibrary.hash("豆豆").count != 64 {
             errors.append("内容哈希长度不对")
         }
@@ -4234,6 +4235,61 @@ enum LogicChecks {
             if result.jsonNextTitles != ["第一章", "第二章"] {
                 errors.append("JSON 目录没有跟着下一页: \(result.jsonNextTitles)")
             }
+        }
+    }
+
+    private static func checkXiangSeExperienceUpgrades(_ errors: inout [String]) {
+        // 1. 点击区域模式（标准 / 单手 / 全屏下翻）边界判定
+        if ReaderEngine.tapAction(xFraction: 0.10, mode: .standard) != .prevPage {
+            errors.append("标准点击区域左侧未返回上一页")
+        }
+        if ReaderEngine.tapAction(xFraction: 0.25, mode: .oneHandRight) != .toggleChrome {
+            errors.append("单手模式 0.25 未触发菜单")
+        }
+        if ReaderEngine.tapAction(xFraction: 0.55, mode: .oneHandRight) != .nextPage {
+            errors.append("单手模式 0.55 未返回下一页")
+        }
+        if ReaderEngine.tapAction(xFraction: 0.10, mode: .fullNext) != .nextPage {
+            errors.append("全屏下翻模式左侧未返回下一页")
+        }
+        if ReaderEngine.tapAction(xFraction: 0.50, mode: .fullNext) != .toggleChrome {
+            errors.append("全屏下翻模式中央未触发菜单")
+        }
+
+        // 2. ReaderSettingsStore 旧版 JSON 向后兼容解码
+        let legacyJSON = #"{"fontSize":22,"themeID":"eyecare"}"#
+        let testKey = "doudou.reader.settings.v1"
+        let backup = UserDefaults.standard.data(forKey: testKey)
+        defer {
+            if let backup {
+                UserDefaults.standard.set(backup, forKey: testKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: testKey)
+            }
+        }
+        UserDefaults.standard.set(Data(legacyJSON.utf8), forKey: testKey)
+        let restored = ReaderSettingsStore(loadSaved: true)
+        if abs(restored.fontSize - 22) > 0.1 || restored.themeID != "eyecare" {
+            errors.append("旧版 ReaderSettingsStore JSON 恢复基础字段失败")
+        }
+        if restored.tapZoneMode != .standard || !restored.followSystemBrightness {
+            errors.append("旧版 ReaderSettingsStore JSON 缺失新字段默认值异常")
+        }
+
+        // 3. 搜索相关性打分排序（完全匹配 > 前缀匹配 > 作者匹配 > 包含匹配）
+        let exact = BookSearch.relevanceScore(title: "凡人修仙传", author: "忘语", query: "凡人修仙传")
+        let prefix = BookSearch.relevanceScore(title: "凡人修仙传之仙界篇", author: "忘语", query: "凡人修仙传")
+        let authorOnly = BookSearch.relevanceScore(title: "魔天记", author: "忘语", query: "忘语")
+        let partial = BookSearch.relevanceScore(title: "重生之凡人修仙", author: "路人", query: "凡人修仙传")
+        if !(exact > prefix && prefix > partial) || authorOnly < 500 {
+            errors.append("搜索相关性打分顺序错误: exact=\(exact) prefix=\(prefix) author=\(authorOnly) partial=\(partial)")
+        }
+
+        // 4. JSContextPool 连续执行隔离性
+        let r1 = RuleJSEvaluator.evaluate(script: "var leaked = 'POLLUTED'; return result + '_1';", input: ["alpha"])
+        let r2 = RuleJSEvaluator.evaluate(script: "return (typeof leaked === 'undefined' ? 'CLEAN' : leaked) + '_' + result;", input: ["beta"])
+        if r1 != ["alpha_1"] || r2 != ["CLEAN_beta"] {
+            errors.append("JSContextPool 全局变量隔离失败: r1=\(r1) r2=\(r2)")
         }
     }
 }

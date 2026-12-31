@@ -97,6 +97,49 @@ nonisolated enum BookSearch {
         return title.localizedStandardContains(needle) || author.localizedStandardContains(needle)
     }
 
+    /// 搜索相关性打分：书名完全一致 +1000、书名前缀匹配 +600、作者完全一致 +500、书名包含 +300、作者包含 +150。
+    static func relevanceScore(title: String, author: String, query: String) -> Int {
+        let q = BookIdentity.normalize(query)
+        guard !q.isEmpty else { return 0 }
+        let t = BookIdentity.normalize(title)
+        let a = BookIdentity.normalize(author)
+        var score = 0
+        if t == q {
+            score += 1000
+        } else if t.hasPrefix(q) {
+            score += 600
+        } else if t.contains(q) {
+            score += 300
+        }
+        if !a.isEmpty {
+            if a == q {
+                score += 500
+            } else if a.contains(q) {
+                score += 150
+            }
+        }
+        return score
+    }
+
+    /// 按相关性得分降序 > 多源命中数降序 > 原顺序稳定排序。
+    static func sortHitsByRelevance<T>(
+        _ items: [T],
+        query: String,
+        title: (T) -> String,
+        author: (T) -> String,
+        hitCount: (T) -> Int
+    ) -> [T] {
+        items.enumerated().sorted { lhs, rhs in
+            let lScore = relevanceScore(title: title(lhs.element), author: author(lhs.element), query: query)
+            let rScore = relevanceScore(title: title(rhs.element), author: author(rhs.element), query: query)
+            if lScore != rScore { return lScore > rScore }
+            let lHits = hitCount(lhs.element)
+            let rHits = hitCount(rhs.element)
+            if lHits != rHits { return lHits > rHits }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     /// 换源结果：其他书源里，书名和作者对得上的那几本。当前书源和当前地址不算。
     static func switchHits(
         title: String,
@@ -162,7 +205,7 @@ nonisolated enum BookSearch {
     static func updates(
         query: String,
         sources: [SwitchableSource],
-        concurrency: Int = 4,
+        concurrency: Int = 10,
         timeout: Duration = .seconds(15),
         search: @escaping @Sendable (SwitchableSource, String) async throws -> [CatalogBook] = { source, needle in
             try await BookSourceLibrary.catalog(for: source).search(query: needle)
@@ -190,7 +233,7 @@ nonisolated enum BookSearch {
     static func run(
         query: String,
         sources: [SwitchableSource],
-        concurrency: Int = 4,
+        concurrency: Int = 10,
         timeout: Duration = .seconds(15),
         search: @escaping @Sendable (SwitchableSource, String) async throws -> [CatalogBook] = { source, needle in
             try await BookSourceLibrary.catalog(for: source).search(query: needle)

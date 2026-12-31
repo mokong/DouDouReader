@@ -49,12 +49,12 @@ struct SourceBrowserView: View {
             // 二级多维属性筛选器（分类、字数、状态、免费/VIP、品质、更新、排序）
             filterDimensionsView
 
-            Divider().background(Color.white.opacity(0.12))
+            Divider()
 
             // 书籍列表流
             bookStreamView
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(ShelfInk.paper.ignoresSafeArea())
         #if os(iOS) || os(visionOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -84,7 +84,7 @@ struct SourceBrowserView: View {
                             .fixedSize()
                             .layoutPriority(1)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ShelfInk.ink)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换书源")
@@ -92,12 +92,10 @@ struct SourceBrowserView: View {
             }
         }
         #if os(iOS) || os(visionOS)
-        .toolbarBackground(Color.black, for: .navigationBar)
+        .toolbarBackground(ShelfInk.paper, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .toolbarColorScheme(.dark, for: .navigationBar)
         #endif
-        .preferredColorScheme(.dark)
-        .tint(Color(red: 0.2, green: 0.6, blue: 1.0))
+        .tint(ShelfInk.accent)
         .sheet(isPresented: $showSwitchSheet) {
             SwitchSiteSheet(selectedID: $selectedSiteID) { item in
                 updateSite(item)
@@ -111,18 +109,26 @@ struct SourceBrowserView: View {
         .sheet(item: $pendingDetail) { draft in
             BookDetailSheet(
                 draft: draft,
-                catalog: activeCatalog as? any IncrementalBookCatalog
-            ) {
-                pendingDetail = nil
-                Task {
-                    await openOrDownloadBook(
-                        title: draft.title,
-                        author: draft.author,
-                        bookID: draft.bookID,
-                        coverURL: draft.coverURL
-                    )
+                catalog: activeCatalog as? any IncrementalBookCatalog,
+                onRead: { toc, chapterIndex in
+                    pendingDetail = nil
+                    Task {
+                        await openOrDownloadBook(
+                            title: draft.title,
+                            author: draft.author,
+                            bookID: draft.bookID,
+                            coverURL: draft.coverURL,
+                            toc: toc,
+                            openingIndex: chapterIndex
+                        )
+                    }
+                },
+                onAddToShelf: { toc in
+                    Task {
+                        await addToShelf(draft: draft, toc: toc)
+                    }
                 }
-            }
+            )
         }
         .onChange(of: showSwitchSheet) { _, isOpen in
             guard !isOpen, let entry = selectedEntry, entry.id != selectedSiteID else { return }
@@ -180,7 +186,7 @@ struct SourceBrowserView: View {
             showSourceManager = true
         } label: {
             Image(systemName: "slider.horizontal.3")
-                .foregroundStyle(.white)
+                .foregroundStyle(ShelfInk.ink)
         }
         .accessibilityLabel("书源管理")
     }
@@ -191,9 +197,9 @@ struct SourceBrowserView: View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(Color.white.opacity(0.6))
+                    .foregroundStyle(ShelfInk.secondary)
                 TextField("搜索书名或作者", text: $query)
-                    .foregroundColor(.white)
+                    .foregroundStyle(ShelfInk.ink)
                     .font(.system(size: 14))
                     .onSubmit {
                         Task { await search() }
@@ -205,24 +211,28 @@ struct SourceBrowserView: View {
                         Task { await loadDiscover() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(Color.white.opacity(0.5))
+                            .foregroundStyle(ShelfInk.secondary)
                             .font(.system(size: 14))
                     }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .background(ShelfInk.card, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(ShelfInk.line, lineWidth: 1)
+            }
 
             Button("检索") {
                 Task { await search() }
             }
             .font(.system(size: 14, weight: .medium))
-            .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+            .foregroundStyle(ShelfInk.accent)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+        .background(ShelfInk.paper)
     }
 
     // MARK: - 一级分类频道栏（根据当前书源实际频道动态渲染）
@@ -244,16 +254,12 @@ struct SourceBrowserView: View {
                                 } label: {
                                     Text(channel.title)
                                         .font(.system(size: 15, weight: chosen ? .bold : .regular))
-                                        .foregroundColor(
-                                            chosen
-                                                ? Color(red: 0.0, green: 0.85, blue: 0.95)
-                                                : Color.white.opacity(0.85)
-                                        )
+                                        .foregroundStyle(chosen ? ShelfInk.accent : ShelfInk.ink)
                                 }
                                 .buttonStyle(.plain)
 
                                 Rectangle()
-                                    .fill(chosen ? Color(red: 0.0, green: 0.85, blue: 0.95) : Color.clear)
+                                    .fill(chosen ? ShelfInk.accent : Color.clear)
                                     .frame(height: 2)
                                     .cornerRadius(1)
                             }
@@ -263,7 +269,7 @@ struct SourceBrowserView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 4)
                 }
-                .background(Color.black)
+                .background(ShelfInk.paper)
             }
         }
     }
@@ -282,7 +288,7 @@ struct SourceBrowserView: View {
             }
         }
         .padding(.vertical, currentChannel?.filters.isEmpty == false ? 6 : 0)
-        .background(Color.black)
+        .background(ShelfInk.paper)
     }
 
     @ViewBuilder
@@ -297,11 +303,7 @@ struct SourceBrowserView: View {
                     } label: {
                         Text(item.0)
                             .font(.system(size: 13, weight: selectedSort == item.1 ? .semibold : .regular))
-                            .foregroundColor(
-                                selectedSort == item.1
-                                    ? Color(red: 0.0, green: 0.85, blue: 0.95)
-                                    : Color.white.opacity(0.7)
-                            )
+                            .foregroundStyle(selectedSort == item.1 ? ShelfInk.accent : ShelfInk.secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -322,18 +324,14 @@ struct SourceBrowserView: View {
                         } label: {
                             Text(option.label)
                                 .font(.system(size: 13, weight: currentValue == option.value ? .semibold : .regular))
-                                .foregroundColor(
-                                    currentValue == option.value
-                                        ? Color(red: 0.0, green: 0.85, blue: 0.95)
-                                        : Color.white.opacity(0.7)
-                                )
+                                .foregroundStyle(currentValue == option.value ? ShelfInk.accent : ShelfInk.secondary)
                         }
                         .buttonStyle(.plain)
 
                         if index < filter.options.count - 1 {
                             Text("·")
                                 .font(.system(size: 12))
-                                .foregroundColor(Color.white.opacity(0.3))
+                                .foregroundStyle(ShelfInk.secondary.opacity(0.6))
                         }
                     }
                 }
@@ -350,10 +348,10 @@ struct SourceBrowserView: View {
             VStack(spacing: 12) {
                 Spacer()
                 ProgressView()
-                    .tint(Color.cyan)
+                    .tint(ShelfInk.accent)
                 Text(status.isEmpty ? "正在连接 \(selectedEntry?.name ?? "书源")..." : status)
                     .font(.system(size: 14))
-                    .foregroundColor(Color.white.opacity(0.6))
+                    .foregroundStyle(ShelfInk.secondary)
                     .multilineTextAlignment(.center)
                 Spacer()
             }
@@ -380,7 +378,7 @@ struct SourceBrowserView: View {
     private func bookList(_ books: [CatalogBook], badge: String, isDiscover: Bool = false) -> some View {
         ScrollView {
             LazyVStack(spacing: 16) {
-                ForEach(books) { book in
+                ForEach(Array(books.enumerated()), id: \.element.id) { index, book in
                     bookCard(
                         title: book.title,
                         author: book.author.isEmpty ? "未知作者" : book.author,
@@ -393,7 +391,7 @@ struct SourceBrowserView: View {
                         latestChapter: book.latestChapter
                     )
                     .task(id: book.id + "\n" + book.coverURL) {
-                        await backfillCover(bookID: book.id, discover: isDiscover)
+                        await backfillCover(bookID: book.id, index: index, discover: isDiscover)
                     }
                 }
                 if isDiscover {
@@ -413,11 +411,11 @@ struct SourceBrowserView: View {
             } label: {
                 HStack {
                     if loadingMore {
-                        ProgressView().tint(Color.cyan)
+                        ProgressView().tint(ShelfInk.accent)
                     }
                     Text(loadingMore ? "正在加载下一页..." : "加载更多")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+                        .foregroundStyle(ShelfInk.accent)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
@@ -427,7 +425,7 @@ struct SourceBrowserView: View {
         } else {
             Text("已经到底啦")
                 .font(.system(size: 12))
-                .foregroundColor(Color.white.opacity(0.35))
+                .foregroundStyle(ShelfInk.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
         }
@@ -438,14 +436,14 @@ struct SourceBrowserView: View {
             Spacer()
             Image(systemName: symbol)
                 .font(.system(size: 40))
-                .foregroundColor(Color.white.opacity(0.3))
+                .foregroundStyle(ShelfInk.secondary.opacity(0.6))
             Text(title)
                 .font(.system(size: 15))
-                .foregroundColor(Color.white.opacity(0.6))
+                .foregroundStyle(ShelfInk.ink)
                 .multilineTextAlignment(.center)
             Text(detail)
                 .font(.system(size: 13))
-                .foregroundColor(Color.white.opacity(0.4))
+                .foregroundStyle(ShelfInk.secondary)
                 .multilineTextAlignment(.center)
             HStack(spacing: 12) {
                 Button("重试") {
@@ -459,7 +457,7 @@ struct SourceBrowserView: View {
                 }
             }
             .font(.system(size: 14, weight: .semibold))
-            .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+            .foregroundStyle(ShelfInk.accent)
             Spacer()
         }
         .padding(.horizontal, 24)
@@ -506,7 +504,7 @@ struct SourceBrowserView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title)
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
+                        .foregroundStyle(ShelfInk.ink)
                         .lineLimit(1)
 
                     Text([author, category, status]
@@ -514,24 +512,29 @@ struct SourceBrowserView: View {
                         .filter { !$0.isEmpty }
                         .joined(separator: " · "))
                         .font(.system(size: 13))
-                        .foregroundColor(Color.white.opacity(0.6))
+                        .foregroundStyle(ShelfInk.secondary)
                         .lineLimit(1)
 
                     Text(summary)
                         .font(.system(size: 12))
-                        .foregroundColor(Color.white.opacity(0.4))
+                        .foregroundStyle(ShelfInk.secondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
                     if addingID == bookID {
                         Text(self.status.isEmpty ? "正在加入书架..." : self.status)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(Color(red: 0.0, green: 0.85, blue: 0.95))
+                            .foregroundStyle(ShelfInk.accent)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.vertical, 4)
+            .padding(12)
+            .background(ShelfInk.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(ShelfInk.line, lineWidth: 1)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -702,8 +705,9 @@ struct SourceBrowserView: View {
         }
     }
 
-    /// 列表行经常只有书名。卡片露出来以后，再向详情页补封面。
-    private func backfillCover(bookID: String, discover: Bool) async {
+    /// 列表行经常只有书名。卡片露出来以后，再向详情页补封面（仅限前 10 条，防止触发站点 403）。
+    private func backfillCover(bookID: String, index: Int, discover: Bool) async {
+        guard index < 10 else { return }
         let current = discover ? discoverBooks : searchResults
         guard let book = current.first(where: { $0.id == bookID }),
               book.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -753,9 +757,42 @@ struct SourceBrowserView: View {
         }
     }
 
-    private func openOrDownloadBook(title: String, author: String, bookID: String, coverURL: String = "") async {
+    private func addToShelf(draft: BookDetailDraft, toc: OnlineTOC?) async {
+        let remoteID = draft.bookID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remoteID.isEmpty else { return }
+        if BookLibrary.existingRemote(bookID: remoteID, context: modelContext) != nil
+            || BookLibrary.existingOnline(title: draft.title, author: draft.author, context: modelContext) != nil {
+            return
+        }
+        guard let catalog = activeCatalog as? IncrementalBookCatalog else {
+            errorText = "这个书源不能按章阅读"
+            return
+        }
+        do {
+            _ = try await importBook(
+                title: draft.title,
+                author: draft.author,
+                bookID: remoteID,
+                coverURL: draft.coverURL,
+                catalog: catalog,
+                toc: toc,
+                openingIndex: 0
+            )
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func openOrDownloadBook(
+        title: String,
+        author: String,
+        bookID: String,
+        coverURL: String = "",
+        toc: OnlineTOC? = nil,
+        openingIndex: Int = 0
+    ) async {
         addingID = bookID
-        status = "正在读取第一章..."
+        status = openingIndex > 0 ? "正在读取章节..." : "正在读取第一章..."
         defer {
             addingID = nil
             if !discoverLoading && !searching {
@@ -779,10 +816,55 @@ struct SourceBrowserView: View {
         }
 
         do {
+            let imported = try await importBook(
+                title: title,
+                author: author,
+                bookID: bookID,
+                coverURL: coverURL,
+                catalog: catalog,
+                toc: toc,
+                openingIndex: openingIndex
+            )
+            onOpen(imported.book.id)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func importBook(
+        title: String,
+        author: String,
+        bookID: String,
+        coverURL: String,
+        catalog: IncrementalBookCatalog,
+        toc: OnlineTOC?,
+        openingIndex: Int
+    ) async throws -> ImportedBook {
+        let imported: ImportedBook
+        if let toc, !toc.chapters.isEmpty {
+            let normalized = RemoteChapterList.normalizedAscending(toc.chapters)
+            let targetIndex = normalized.indices.contains(openingIndex) ? openingIndex : 0
+            let body = try await catalog.fetchChapterText(url: normalized[targetIndex].url)
+            let importedTitle = toc.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedCover = toc.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? coverURL : toc.coverURL
+            let resolvedAuthor = toc.author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? author : toc.author
+            imported = try BookLibrary.importOnline(
+                text: "",
+                suggestedTitle: importedTitle.isEmpty ? title : importedTitle,
+                author: resolvedAuthor,
+                remoteBookID: bookID,
+                remoteSourceID: selectedEntry?.id ?? "",
+                chapters: normalized,
+                openingBody: body,
+                coverURL: resolvedCover,
+                openingIndex: targetIndex,
+                context: modelContext
+            )
+        } else {
             let opening = try await catalog.fetchOpening(bookID: bookID)
             let importedTitle = opening.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedCover = opening.coverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? coverURL : opening.coverURL
-            let imported = try BookLibrary.importOnline(
+            imported = try BookLibrary.importOnline(
                 text: opening.text,
                 suggestedTitle: importedTitle.isEmpty ? title : importedTitle,
                 author: author,
@@ -791,17 +873,16 @@ struct SourceBrowserView: View {
                 chapters: opening.chapters,
                 openingBody: opening.openingBody,
                 coverURL: resolvedCover,
+                openingIndex: 0,
                 context: modelContext
             )
-            let listedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
-            if imported.isNew, imported.book.author.isEmpty, !listedAuthor.isEmpty, listedAuthor != "未知作者" {
-                imported.book.author = listedAuthor
-                try? modelContext.save()
-            }
-            onOpen(imported.book.id)
-        } catch {
-            errorText = error.localizedDescription
         }
+        let listedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
+        if imported.isNew, imported.book.author.isEmpty, !listedAuthor.isEmpty, listedAuthor != "未知作者" {
+            imported.book.author = listedAuthor
+            try? modelContext.save()
+        }
+        return imported
     }
 }
 
@@ -837,13 +918,13 @@ struct SwitchSiteSheet: View {
                             dismiss()
                         }
                         .font(.system(size: 17))
-                        .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+                        .foregroundStyle(ShelfInk.accent)
 
                         Spacer()
 
                         Text("切换站点")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundColor(.white)
+                            .foregroundStyle(ShelfInk.ink)
 
                         Spacer()
 
@@ -852,7 +933,7 @@ struct SwitchSiteSheet: View {
                             dismiss()
                         }
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+                        .foregroundStyle(ShelfInk.accent)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
@@ -860,40 +941,44 @@ struct SwitchSiteSheet: View {
                     // 搜索框（搜索名称与 host）
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .foregroundColor(Color.white.opacity(0.5))
+                            .foregroundStyle(ShelfInk.secondary)
                             .font(.system(size: 15))
                         TextField("搜索名称与 host", text: $searchText)
-                            .foregroundColor(.white)
+                            .foregroundStyle(ShelfInk.ink)
                             .font(.system(size: 15))
                         if !searchText.isEmpty {
                             Button {
                                 searchText = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(Color.white.opacity(0.5))
+                                    .foregroundStyle(ShelfInk.secondary)
                                     .font(.system(size: 14))
                             }
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .background(ShelfInk.card, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(ShelfInk.line, lineWidth: 1)
+                    }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
 
-                    // 站点分组平铺列表（参考截图 2：纯黑底、分割线）
+                    // 站点分组平铺列表
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             if groupedSites.isEmpty {
                                 Text("没有已启用的书源。请到书源管理里勾选，或导入新书源。")
                                     .font(.system(size: 14))
-                                    .foregroundColor(Color.white.opacity(0.55))
+                                    .foregroundStyle(ShelfInk.secondary)
                                     .padding(24)
                             }
                             ForEach(Array(groupedSites.enumerated()), id: \.element.name) { index, group in
                                 Text(group.name)
                                     .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(Color.white.opacity(0.45))
+                                    .foregroundStyle(ShelfInk.secondary)
                                     .padding(.horizontal, 16)
                                     .padding(.top, index == 0 ? 10 : 18)
                                     .padding(.bottom, 6)
@@ -902,14 +987,13 @@ struct SwitchSiteSheet: View {
                                     siteRow(site: site)
                                         .padding(.horizontal, 16)
                                     Divider()
-                                        .background(Color.white.opacity(0.08))
                                         .padding(.leading, 42)
                                 }
                             }
                         }
                         .padding(.bottom, 24)
                     }
-                    .background(Color.black)
+                    .background(ShelfInk.paper)
 
                     // 底部管理与导入快捷入口
                     HStack {
@@ -921,12 +1005,12 @@ struct SwitchSiteSheet: View {
                                 Text("管理与导入外部书源")
                             }
                             .font(.system(size: 14))
-                            .foregroundColor(Color(red: 0.2, green: 0.6, blue: 1.0))
+                            .foregroundStyle(ShelfInk.accent)
                         }
                     }
                     .padding(.vertical, 10)
                 }
-                .background(Color.black.ignoresSafeArea())
+                .background(ShelfInk.paper.ignoresSafeArea())
             }
             .navigationDestination(isPresented: $showingManager) {
                 SourceManagerView()
@@ -941,24 +1025,21 @@ struct SwitchSiteSheet: View {
             tempSelectedID = site.id
         } label: {
             HStack(spacing: 10) {
-                // 左侧统一文档图标（参考截图 2）
                 Image(systemName: "doc.fill")
                     .font(.system(size: 15))
-                    .foregroundColor(Color.white.opacity(0.85))
+                    .foregroundStyle(ShelfInk.secondary)
 
-                // 中间站点名称与标签
                 Text(site.siteTitle)
                     .font(.system(size: 14.5))
-                    .foregroundColor(.white)
+                    .foregroundStyle(ShelfInk.ink)
                     .lineLimit(1)
 
                 Spacer()
 
-                // 右侧亮蓝色选中对勾（参考截图 2）
                 if tempSelectedID == site.id {
                     Image(systemName: "checkmark")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color(red: 0.0, green: 0.5, blue: 1.0))
+                        .foregroundStyle(ShelfInk.accent)
                 }
             }
             .padding(.vertical, 9)
@@ -1142,6 +1223,31 @@ struct SourceManagerView: View {
     @State private var detailRecord: SourceRecord?
     @State private var importingLocalFile = false
     @State private var sourceSearch = ""
+    @State private var checkStatuses: [UUID: SourceCheckStatus] = [:]
+    @State private var batchChecking = false
+
+    private enum SourceCheckStatus: Equatable {
+        case testing
+        case ok(ms: Int)
+        case empty
+        case failed(String)
+
+        var isAbnormal: Bool {
+            switch self {
+            case .empty, .failed:
+                return true
+            case .testing, .ok:
+                return false
+            }
+        }
+    }
+
+    private var abnormalCheckedIDs: [UUID] {
+        sources.compactMap { source in
+            guard source.enabled, let status = checkStatuses[source.id], status.isAbnormal else { return nil }
+            return source.id
+        }
+    }
 
     var body: some View {
         List {
@@ -1201,6 +1307,30 @@ struct SourceManagerView: View {
             Section {
                 TextField("搜索名称 / 地址 / 分组", text: $sourceSearch)
                     .textFieldStyle(.roundedBorder)
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await batchCheckEnabledSources() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if batchChecking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "checkmark.shield")
+                            }
+                            Text(batchChecking ? "正在校验..." : "一键校验启用源")
+                        }
+                    }
+                    .disabled(batchChecking || sources.allSatisfy { !$0.enabled })
+
+                    Spacer()
+
+                    if !batchChecking && !abnormalCheckedIDs.isEmpty {
+                        Button("停用异常源 (\(abnormalCheckedIDs.count))", role: .destructive) {
+                            disableAbnormalSources()
+                        }
+                        .font(.footnote.weight(.medium))
+                    }
+                }
             } header: {
                 HStack {
                     Text("已添加的书源 (\(sources.count))")
@@ -1333,6 +1463,7 @@ struct SourceManagerView: View {
             HStack {
                 Text(source.name).font(.headline)
                 Spacer()
+                checkBadge(for: source.id)
                 badgeFor(source: source)
                 if !source.subscriptionURL.isEmpty, updatingID != source.id {
                     Button {
@@ -1556,6 +1687,89 @@ struct SourceManagerView: View {
             testResult = "测试失败：\(error.localizedDescription)"
         }
         testAlert = true
+    }
+
+    @ViewBuilder
+    private func checkBadge(for id: UUID) -> some View {
+        if let status = checkStatuses[id] {
+            switch status {
+            case .testing:
+                ProgressView()
+                    .controlSize(.mini)
+            case .ok(let ms):
+                badgeView(title: "\(ms)ms", color: .green)
+            case .empty:
+                badgeView(title: "无结果", color: .orange)
+            case .failed:
+                badgeView(title: "失败", color: .red)
+            }
+        }
+    }
+
+    private func batchCheckEnabledSources() async {
+        guard !batchChecking else { return }
+        let targets: [(id: UUID, rawJSON: String)] = sources
+            .filter(\.enabled)
+            .compactMap { source in
+                guard !source.rawJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                return (source.id, source.rawJSON)
+            }
+        guard !targets.isEmpty else { return }
+        batchChecking = true
+        defer { batchChecking = false }
+
+        for target in targets {
+            checkStatuses[target.id] = .testing
+        }
+
+        let maxConcurrency = 6
+        await withTaskGroup(of: (UUID, SourceCheckStatus).self) { group in
+            var index = 0
+            func enqueueNext() {
+                guard index < targets.count else { return }
+                let target = targets[index]
+                index += 1
+                group.addTask {
+                    await Self.checkSingleSource(id: target.id, rawJSON: target.rawJSON)
+                }
+            }
+            for _ in 0..<min(maxConcurrency, targets.count) {
+                enqueueNext()
+            }
+            for await (id, status) in group {
+                checkStatuses[id] = status
+                enqueueNext()
+            }
+        }
+    }
+
+    private nonisolated static func checkSingleSource(id: UUID, rawJSON: String) async -> (UUID, SourceCheckStatus) {
+        guard let decoded = try? BookSourceParser.decodeSingleSource(json: rawJSON) else {
+            return (id, .failed("规则无效"))
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            let catalog = RuleBasedBookCatalog(recordID: id.uuidString, source: decoded)
+            let results = try await catalog.search(query: "斗破")
+            let elapsed = start.duration(to: clock.now)
+            let ms = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+            if results.isEmpty {
+                return (id, .empty)
+            }
+            return (id, .ok(ms: max(1, ms)))
+        } catch {
+            return (id, .failed(error.localizedDescription))
+        }
+    }
+
+    private func disableAbnormalSources() {
+        let abnormalSet = Set(abnormalCheckedIDs)
+        guard !abnormalSet.isEmpty else { return }
+        for source in sources where abnormalSet.contains(source.id) {
+            source.enabled = false
+        }
+        try? modelContext.save()
     }
 }
 

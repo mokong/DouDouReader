@@ -29,6 +29,8 @@ private final class SourceWebLoader: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<String, Error>?
     private var webView: WKWebView?
     private var timeoutTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
+    private var didRetryChallenge = false
 
     func load(url: URL, headers: [String: String]) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
@@ -55,15 +57,47 @@ private final class SourceWebLoader: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        readHTML(from: webView, allowChallengeRetry: true)
+    }
+
+    private func readHTML(from webView: WKWebView, allowChallengeRetry: Bool) {
         webView.evaluateJavaScript("document.documentElement.outerHTML") { [weak self] value, error in
+            guard let self else { return }
             if let error {
-                self?.finish(.failure(error))
+                self.finish(.failure(error))
                 return
             }
             let html = (value as? String) ?? ""
             if html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self?.finish(.failure(SourceError.badResponse))
-            } else {
+                self.finish(.failure(SourceError.badResponse))
+                return
+            }
+            if allowChallengeRetry, !self.didRetryChallenge, SourceWebFetcher.looksLikeChallenge(Data(html.utf8)) {
+                self.didRetryChallenge = true
+                self.retryTask?.cancel()
+                self.retryTask = Task { @MainActor [weak self, weak webView] in
+                    try? await Task.sleep(nanoseconds: 2_200_000_000)
+                    guard let self, !Task.isCancelled, self.continuation != nil, let webView else { return }
+                    self.readHTML(from: webView, allowChallengeRetry: false)
+                }
+                return
+            }
+            self.syncCookiesAndFinish(from: webView, html: html)
+        }
+    }
+
+    private func syncCookiesAndFinish(from webView: WKWebView, html: String) {
+        let host = webView.url?.host?.lowercased()
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            if let host {
+                for cookie in cookies {
+                    let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                    if host == domain || host.hasSuffix("." + domain) {
+                        HTTPCookieStorage.shared.setCookie(cookie)
+                    }
+                }
+            }
+            Task { @MainActor [weak self] in
                 self?.finish(.success(html))
             }
         }
@@ -80,6 +114,8 @@ private final class SourceWebLoader: NSObject, WKNavigationDelegate {
     private func finish(_ result: Result<String, Error>) {
         timeoutTask?.cancel()
         timeoutTask = nil
+        retryTask?.cancel()
+        retryTask = nil
         webView?.navigationDelegate = nil
         webView = nil
         guard let continuation else { return }

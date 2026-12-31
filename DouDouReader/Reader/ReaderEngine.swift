@@ -498,7 +498,7 @@ final class ReaderEngine {
             showsChrome = true
             return
         }
-        switch Self.tapAction(xFraction: xFraction) {
+        switch Self.tapAction(xFraction: xFraction, mode: settings.tapZoneMode) {
         case .prevPage: go(delta: -1)
         case .nextPage: go(delta: 1)
         case .toggleChrome: showsChrome.toggle()
@@ -511,9 +511,23 @@ final class ReaderEngine {
     }
 
     nonisolated static func tapAction(xFraction: CGFloat) -> TapAction {
-        if xFraction < 0.30 { return .prevPage }
-        if xFraction > 0.70 { return .nextPage }
-        return .toggleChrome
+        tapAction(xFraction: xFraction, mode: .standard)
+    }
+
+    nonisolated static func tapAction(xFraction: CGFloat, mode: TapZoneMode) -> TapAction {
+        switch mode {
+        case .standard:
+            if xFraction < 0.30 { return .prevPage }
+            if xFraction > 0.70 { return .nextPage }
+            return .toggleChrome
+        case .oneHandRight:
+            if xFraction < 0.18 { return .prevPage }
+            if xFraction > 0.48 { return .nextPage }
+            return .toggleChrome
+        case .fullNext:
+            if xFraction >= 0.35 && xFraction <= 0.65 { return .toggleChrome }
+            return .nextPage
+        }
     }
 
     /// 工具栏听书入口的点击行为（纯函数）：未朗读=点一次直接开始；朗读中=展开控制菜单。
