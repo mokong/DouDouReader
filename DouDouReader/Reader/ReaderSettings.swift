@@ -122,6 +122,16 @@ nonisolated enum TapZoneMode: Int, Codable, CaseIterable, Identifiable, Sendable
     }
 }
 
+nonisolated struct PurifyRuleItem: Codable, Identifiable, Equatable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var name: String
+    var pattern: String
+    var replacement: String = ""
+    var isRegex: Bool = false
+    var enabled: Bool = true
+    var scopeBookID: String = "" // 空串表示全局，否则仅对该书生效
+}
+
 nonisolated struct LayoutSnapshot: Equatable, Hashable, Sendable {
     var fontName: String
     var fontSize: Double
@@ -179,6 +189,8 @@ final class ReaderSettingsStore {
     var speechVoiceID: String = "" { didSet { persist() } }
     var sleepMinutes: Int = 0 { didSet { persist() } }
     var blockWords: String = "" { didSet { persist() } }
+    var volumeKeyPaging: Bool = false { didSet { persist() } }
+    var purifyRules: [PurifyRuleItem] = [] { didSet { persist() } }
 
     private(set) var revision = 0
     private var ready = false
@@ -258,12 +270,36 @@ final class ReaderSettingsStore {
             speechVoiceID = stored.speechVoiceID
             sleepMinutes = stored.sleepMinutes
             blockWords = stored.blockWords
+            volumeKeyPaging = stored.volumeKeyPaging
+            purifyRules = stored.purifyRules
         }
         clamp()
         ready = loadSaved
     }
 
-    func layoutSnapshot(interfaceDark: Bool) -> LayoutSnapshot {
+    func effectiveBlockWords(forBookID bookID: String = "") -> String {
+        var parts: [String] = []
+        let trimmedBase = blockWords.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBase.isEmpty {
+            parts.append(trimmedBase)
+        }
+        for rule in purifyRules where rule.enabled {
+            guard rule.scopeBookID.isEmpty || rule.scopeBookID == bookID else { continue }
+            let pattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty else { continue }
+            let replacement = rule.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rule.isRegex {
+                parts.append("re:\(pattern)=>\(replacement)")
+            } else if !replacement.isEmpty {
+                parts.append("\(pattern)=>\(replacement)")
+            } else {
+                parts.append(pattern)
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    func layoutSnapshot(interfaceDark: Bool, bookID: String = "") -> LayoutSnapshot {
         LayoutSnapshot(
             fontName: fontName,
             fontSize: fontSize,
@@ -274,7 +310,7 @@ final class ReaderSettingsStore {
             alignment: alignment,
             script: scriptRaw,
             themeID: themeID,
-            blockWords: blockWords,
+            blockWords: effectiveBlockWords(forBookID: bookID),
             interfaceDark: interfaceDark
         )
     }
@@ -418,6 +454,8 @@ final class ReaderSettingsStore {
         var speechVoiceID: String
         var sleepMinutes: Int
         var blockWords: String
+        var volumeKeyPaging: Bool
+        var purifyRules: [PurifyRuleItem]
 
         init(store: ReaderSettingsStore) {
             fontSize = store.fontSize
@@ -450,6 +488,8 @@ final class ReaderSettingsStore {
             speechVoiceID = store.speechVoiceID
             sleepMinutes = store.sleepMinutes
             blockWords = store.blockWords
+            volumeKeyPaging = store.volumeKeyPaging
+            purifyRules = store.purifyRules
         }
 
         init(from decoder: Decoder) throws {
@@ -484,6 +524,8 @@ final class ReaderSettingsStore {
             speechVoiceID = try c.decodeIfPresent(String.self, forKey: .speechVoiceID) ?? ""
             sleepMinutes = try c.decodeIfPresent(Int.self, forKey: .sleepMinutes) ?? 0
             blockWords = try c.decodeIfPresent(String.self, forKey: .blockWords) ?? ""
+            volumeKeyPaging = try c.decodeIfPresent(Bool.self, forKey: .volumeKeyPaging) ?? false
+            purifyRules = try c.decodeIfPresent([PurifyRuleItem].self, forKey: .purifyRules) ?? []
         }
     }
 }

@@ -223,14 +223,44 @@ nonisolated enum StoredChapters {
     /// 读回全部已下载章节（含正文）。优先新格式（index.jsonl + bodies/），
     /// 没有则读旧的整份 chapters.json 并在首次读取时一次性迁移成新格式。
     static func load(fileName: String) -> [StoredChapter] {
-        if let items = loadNewFormat(fileName), !items.isEmpty {
-            return items.sorted { $0.index < $1.index }
-        }
-        if let legacy = loadLegacyJSON(fileName), !legacy.isEmpty {
+        let index = loadIndex(fileName: fileName)
+        guard !index.isEmpty else { return [] }
+        return readBodies(fileName: fileName, entries: Array(index.values)).sorted { $0.index < $1.index }
+    }
+
+    /// 仅解析章节索引（不读取正文 `.body` 文件）。若尚无新格式但存在旧 `chapters.json`，先做一次迁移。
+    static func loadIndex(fileName: String) -> [Int: StoredChapterIndexEntry] {
+        if !persistedIndexExists(fileName: fileName),
+           let legacy = loadLegacyJSON(fileName), !legacy.isEmpty {
             try? save(fileName: fileName, chapters: legacy)
-            return legacy.sorted { $0.index < $1.index }
         }
-        return []
+        return parseIndex(fileName)
+    }
+
+    /// 窗口懒加载：只读取 `[targetIndex - radius, targetIndex + radius]` 区间内的正文文件；
+    /// 若该区间为空，则退回读取离 `targetIndex` 最近的 1~3 章。
+    static func loadWindow(fileName: String, around targetIndex: Int, radius: Int = 8) -> [StoredChapter] {
+        let index = loadIndex(fileName: fileName)
+        guard !index.isEmpty else { return [] }
+        let safeRadius = max(0, radius)
+        let lower = targetIndex - safeRadius
+        let upper = targetIndex + safeRadius
+        var selected = index.values.filter { $0.i >= lower && $0.i <= upper }
+        if selected.isEmpty {
+            selected = Array(
+                index.values
+                    .sorted { abs($0.i - targetIndex) < abs($1.i - targetIndex) }
+                    .prefix(3)
+            )
+        }
+        return readBodies(fileName: fileName, entries: selected).sorted { $0.index < $1.index }
+    }
+
+    /// O(1) 读取单章正文。
+    static func loadSingle(fileName: String, index: Int) -> StoredChapter? {
+        let map = loadIndex(fileName: fileName)
+        guard let entry = map[index] else { return nil }
+        return readBody(fileName: fileName, entry: entry)
     }
 
     /// 整份重写索引并补齐正文文件。只在换源 remap、首次迁移、建书时调用，
@@ -265,7 +295,7 @@ nonisolated enum StoredChapters {
         if FileManager.default.fileExists(atPath: indexURL.path),
            let handle = try? FileHandle(forWritingTo: indexURL) {
             defer { try? handle.close() }
-            try? handle.seekToEnd()
+            _ = try? handle.seekToEnd()
             if let data = line.data(using: .utf8) { try handle.write(contentsOf: data) }
         } else {
             try Data(line.utf8).write(to: indexURL, options: .atomic)
@@ -356,9 +386,9 @@ nonisolated enum StoredChapters {
         BookStorage.fileURL(fileName).appendingPathExtension("chapters.json")
     }
 
-    private static func loadNewFormat(_ fileName: String) -> [StoredChapter]? {
+    private static func parseIndex(_ fileName: String) -> [Int: StoredChapterIndexEntry] {
         let indexURL = chapDir(fileName).appendingPathComponent("index.jsonl")
-        guard let data = try? Data(contentsOf: indexURL) else { return nil }
+        guard let data = try? Data(contentsOf: indexURL) else { return [:] }
         let text = String(decoding: data, as: UTF8.self)
         // 同一 index 出现多行时，后写的覆盖先写的（重下/追加）。
         var latest: [Int: StoredChapterIndexEntry] = [:]
@@ -368,16 +398,20 @@ nonisolated enum StoredChapters {
                   let entry = try? JSONDecoder().decode(StoredChapterIndexEntry.self, from: lineData) else { continue }
             latest[entry.i] = entry
         }
-        guard !latest.isEmpty else { return nil }
-        let bodiesDir = chapDir(fileName).appendingPathComponent("bodies", isDirectory: true)
-        var items: [StoredChapter] = []
-        for entry in latest.values {
-            let bodyURL = bodiesDir.appendingPathComponent("\(entry.b).body")
-            guard let bodyData = try? Data(contentsOf: bodyURL) else { continue }
-            let body = String(decoding: bodyData, as: UTF8.self)
-            items.append(StoredChapter(index: entry.i, title: entry.t, body: body))
-        }
-        return items
+        return latest
+    }
+
+    private static func readBody(fileName: String, entry: StoredChapterIndexEntry) -> StoredChapter? {
+        let bodyURL = chapDir(fileName)
+            .appendingPathComponent("bodies", isDirectory: true)
+            .appendingPathComponent("\(entry.b).body")
+        guard let bodyData = try? Data(contentsOf: bodyURL) else { return nil }
+        let body = String(decoding: bodyData, as: UTF8.self)
+        return StoredChapter(index: entry.i, title: entry.t, body: body)
+    }
+
+    private static func readBodies(fileName: String, entries: [StoredChapterIndexEntry]) -> [StoredChapter] {
+        entries.compactMap { readBody(fileName: fileName, entry: $0) }
     }
 
     private static func loadLegacyJSON(_ fileName: String) -> [StoredChapter]? {

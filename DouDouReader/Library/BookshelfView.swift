@@ -30,9 +30,15 @@ struct HomeShell: View {
     @State private var shelfPath: [ShelfDestination] = []
     /// 阅读页是否正在接管窗口配色。
     @State private var readerOwnsScheme = false
+    @State private var hasOpenedDiscover = false
+    @State private var hasOpenedSources = false
 
     private var readerIsOpen: Bool {
         shelfPath.contains { if case .book = $0 { return true }; return false }
+    }
+
+    private var showsHomeTabs: Bool {
+        !(tab == .shelf && !shelfPath.isEmpty)
     }
 
     var body: some View {
@@ -42,34 +48,37 @@ struct HomeShell: View {
                     .opacity(tab == .shelf ? 1 : 0)
                     .allowsHitTesting(tab == .shelf)
                     .accessibilityHidden(tab != .shelf)
-                if tab == .discover {
+
+                if hasOpenedDiscover {
                     NavigationStack {
                         SourceBrowserView { id in
                             shelfPath = [.book(id)]
-                            tab = .shelf
+                            selectTab(.shelf)
                         }
                     }
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        homeTabs
-                    }
+                    .padding(.bottom, HomeChrome.tabBarHeight)
+                    .opacity(tab == .discover ? 1 : 0)
+                    .allowsHitTesting(tab == .discover)
+                    .accessibilityHidden(tab != .discover)
                 }
-                if tab == .sources {
+
+                if hasOpenedSources {
                     NavigationStack {
                         SourceManagerView()
                     }
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        homeTabs
-                    }
+                    .padding(.bottom, HomeChrome.tabBarHeight)
+                    .opacity(tab == .sources ? 1 : 0)
+                    .allowsHitTesting(tab == .sources)
+                    .accessibilityHidden(tab != .sources)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if tab == .shelf {
-                homeTabs
-                    .opacity(shelfPath.isEmpty ? 1 : 0)
-                    .animation(nil, value: shelfPath.isEmpty)
-                    .allowsHitTesting(shelfPath.isEmpty)
-                    .accessibilityHidden(!shelfPath.isEmpty)
-            }
+
+            homeTabs
+                .opacity(showsHomeTabs ? 1 : 0)
+                .animation(nil, value: showsHomeTabs)
+                .allowsHitTesting(showsHomeTabs)
+                .accessibilityHidden(!showsHomeTabs)
         }
         .background(ShelfInk.paper.ignoresSafeArea())
         .preferredColorScheme(windowScheme)
@@ -103,7 +112,7 @@ struct HomeShell: View {
     private func tabButton(_ title: String, systemImage: String, value: HomeTab) -> some View {
         let selected = tab == value
         return Button {
-            tab = value
+            selectTab(value)
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: systemImage)
@@ -119,9 +128,15 @@ struct HomeShell: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func selectTab(_ value: HomeTab) {
+        if value == .discover { hasOpenedDiscover = true }
+        if value == .sources { hasOpenedSources = true }
+        tab = value
+    }
+
     private func openLaunchTab() {
         if ProcessInfo.processInfo.arguments.contains("-openSources") {
-            tab = .sources
+            selectTab(.sources)
         }
     }
 }
@@ -170,6 +185,17 @@ struct BookshelfView: View {
 
     private var sort: ShelfSort { ShelfSort(rawValue: sortRaw) ?? .recent }
     private var showsGrid: Bool { layoutRaw != "list" }
+
+    private var groupCounts: [String: Int] {
+        var counts: [String: Int] = [:]
+        for book in books {
+            let trimmed = book.groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                counts[trimmed, default: 0] += 1
+            }
+        }
+        return counts
+    }
 
     private var availableGroups: [String] {
         var seen = Set<String>()
@@ -466,11 +492,25 @@ struct BookshelfView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    NavigationLink(value: ShelfDestination.book(book.id)) {
-                        listRow(book)
+                    HStack(spacing: 8) {
+                        NavigationLink(value: ShelfDestination.book(book.id)) {
+                            listRow(book)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { bookMenu(book) }
+
+                        Menu {
+                            bookMenu(book)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(ShelfInk.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("更多操作")
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu { bookMenu(book) }
                 }
                 Rectangle()
                     .fill(ShelfInk.line)
@@ -498,9 +538,21 @@ struct BookshelfView: View {
                 Text(book.author.isEmpty ? "未知作者" : book.author)
                     .font(.subheadline)
                     .foregroundStyle(ShelfInk.secondary)
-                Text(progressText(book))
-                    .font(.caption)
-                    .foregroundStyle(ShelfInk.secondary)
+                HStack(spacing: 6) {
+                    Text(progressText(book))
+                        .font(.caption)
+                        .foregroundStyle(ShelfInk.secondary)
+                    Text(cacheStatusText(book))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(isOnlineBook(book) ? ShelfInk.accent : ShelfInk.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isOnlineBook(book) ? ShelfInk.accent.opacity(0.12) : ShelfInk.chip),
+                            in: Capsule()
+                        )
+                }
+                .lineLimit(1)
                 if !book.currentChapterTitle.isEmpty {
                     Text(book.currentChapterTitle)
                         .font(.caption)
@@ -514,6 +566,21 @@ struct BookshelfView: View {
             }
         }
         .padding(.vertical, 10)
+    }
+
+    private func isOnlineBook(_ book: BookRecord) -> Bool {
+        !book.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !book.remoteChapterList.isEmpty
+    }
+
+    private func cacheStatusText(_ book: BookRecord) -> String {
+        guard isOnlineBook(book) else { return "本地" }
+        let totalChapters = RemoteChapterList.decode(book.remoteChapterList).count
+        let cachedChapters = max(0, book.loadedChapterCount)
+        if totalChapters > 0 {
+            return "已缓存 \(cachedChapters)/\(totalChapters) 章"
+        }
+        return "已缓存 \(cachedChapters) 章"
     }
 
     private func selectionBadge(_ selected: Bool) -> some View {
@@ -587,11 +654,12 @@ struct BookshelfView: View {
     private var groupStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                groupChip(title: "全部", isSelected: selectedGroup == nil) {
+                groupChip(title: "全部 (\(books.count))", isSelected: selectedGroup == nil) {
                     selectedGroup = nil
                 }
                 ForEach(availableGroups, id: \.self) { group in
-                    groupChip(title: group, isSelected: selectedGroup == group) {
+                    let count = groupCounts[group] ?? 0
+                    groupChip(title: "\(group) (\(count))", isSelected: selectedGroup == group) {
                         selectedGroup = group
                     }
                 }

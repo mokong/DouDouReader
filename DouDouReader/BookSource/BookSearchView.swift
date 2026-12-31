@@ -81,8 +81,7 @@ struct BookSearchView: View {
                 draft: draft,
                 catalog: searchCatalog(for: draft.sourceID),
                 onRead: { toc, chapterIndex in
-                    pendingDetail = nil
-                    Task { await open(draft, toc: toc, openingIndex: chapterIndex) }
+                    await openFromDetail(draft, toc: toc, openingIndex: chapterIndex)
                 },
                 onAddToShelf: { toc in
                     Task { await addToShelf(draft, toc: toc) }
@@ -649,7 +648,7 @@ struct BookSearchView: View {
         return BookSourceLibrary.catalog(for: source) as? any IncrementalBookCatalog
     }
 
-    private func open(_ draft: BookDetailDraft, toc: OnlineTOC? = nil, openingIndex: Int = 0) async {
+    private func openFromDetail(_ draft: BookDetailDraft, toc: OnlineTOC?, openingIndex: Int) async -> String? {
         await open(
             SearchRow(
                 id: draft.bookID,
@@ -664,7 +663,9 @@ struct BookSearchView: View {
                 coverURL: draft.coverURL
             ),
             toc: toc,
-            openingIndex: openingIndex
+            openingIndex: openingIndex,
+            presentAlert: false,
+            beforeOpen: { pendingDetail = nil }
         )
     }
 
@@ -695,13 +696,23 @@ struct BookSearchView: View {
         }
     }
 
-    private func open(_ row: SearchRow, toc: OnlineTOC? = nil, openingIndex: Int = 0) async {
+    @discardableResult
+    private func open(
+        _ row: SearchRow,
+        toc: OnlineTOC? = nil,
+        openingIndex: Int = 0,
+        presentAlert: Bool = true,
+        beforeOpen: (() -> Void)? = nil
+    ) async -> String? {
         if let shelfID = row.shelfBookID {
+            beforeOpen?()
             onOpen(shelfID)
-            return
+            return nil
         }
         let remoteID = row.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !remoteID.isEmpty, let sourceID = row.sourceID else { return }
+        guard !remoteID.isEmpty, let sourceID = row.sourceID else {
+            return "书籍信息不完整"
+        }
         addingID = row.id
         status = openingIndex > 0 ? "正在读取章节..." : "正在读取第一章..."
         defer {
@@ -714,12 +725,14 @@ struct BookSearchView: View {
                 existing.coverURL = row.coverURL
                 try? modelContext.save()
             }
+            beforeOpen?()
             onOpen(existing.id)
-            return
+            return nil
         }
         guard let catalog = searchCatalog(for: sourceID) else {
-            errorText = "这个书源不能按章阅读"
-            return
+            let message = "这个书源不能按章阅读"
+            if presentAlert { errorText = message }
+            return message
         }
         do {
             let imported = try await importBook(
@@ -732,9 +745,13 @@ struct BookSearchView: View {
                 toc: toc,
                 openingIndex: openingIndex
             )
+            beforeOpen?()
             onOpen(imported.book.id)
+            return nil
         } catch {
-            errorText = error.localizedDescription
+            let message = error.localizedDescription
+            if presentAlert { errorText = message }
+            return message
         }
     }
 

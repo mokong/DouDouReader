@@ -17,7 +17,7 @@ enum BookSourceParserError: LocalizedError {
 }
 
 /// 书源解析器：支持“阅读 3.0” (Legado) 与 “香色闺阁” (StandarReader / XBS) 的 JSON 配置解析与导入
-enum BookSourceParser {
+nonisolated enum BookSourceParser {
     // MARK: - 主解析入口
 
     static func parse(text: String) throws -> [UniversalBookSource] {

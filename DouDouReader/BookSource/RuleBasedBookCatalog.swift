@@ -85,16 +85,21 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         let prepared = try await prepare(bookID: bookID)
         let count = prepared.chapters.count
         // 约 4 路并发下载；字节累计用 actor 保证线程安全。
-        let semaphore = DispatchSemaphore(value: 4)
+        let gate = ChapterDownloadGate(limit: 4)
         let counter = ByteCounter()
         let collected = try await withThrowingTaskGroup(of: (Int, String).self) { group -> [(Int, String)] in
             for (index, item) in prepared.chapters.enumerated() {
                 group.addTask {
-                    semaphore.wait()
-                    defer { semaphore.signal() }
-                    let content = try await downloadChapter(item.url, title: item.title)
-                    try await counter.add(content.utf8.count)
-                    return (index, content)
+                    await gate.acquire()
+                    do {
+                        let content = try await downloadChapter(item.url, title: item.title)
+                        await gate.release()
+                        try await counter.add(content.utf8.count)
+                        return (index, content)
+                    } catch {
+                        await gate.release()
+                        throw error
+                    }
                 }
             }
             var results: [(Int, String)] = []
@@ -857,7 +862,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     }
 
     private func mapURLError(_ urlError: URLError) -> SourceError {
-        let host = urlError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
+        let host = urlError.failingURL?.absoluteString
             ?? requestHostFallback
         switch urlError.code {
         case .timedOut:
@@ -1932,6 +1937,35 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         }
 
         return books.isEmpty ? nil : books
+    }
+}
+
+/// 异步并发闸门，限制整本下载的并发请求数并避免阻塞协作线程池。
+private actor ChapterDownloadGate {
+    private var available: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) {
+        self.available = max(1, limit)
+    }
+
+    func acquire() async {
+        if available > 0 {
+            available -= 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            available += 1
+        }
     }
 }
 

@@ -3,6 +3,12 @@ import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if os(iOS) || os(visionOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
 extension RGBA {
     var color: Color {
         Color(red: r, green: g, blue: b, opacity: a)
@@ -11,11 +17,13 @@ extension RGBA {
 
 struct SettingsPanel: View {
     @Bindable var settings: ReaderSettingsStore
+    var currentBookID: String = ""
     @Environment(\.dismiss) private var dismiss
     @State private var activeTab: Tab = .typography
     @State private var showFineSpacing = false
     @State private var importingFont = false
     @State private var fontMessage: String?
+    @State private var showPurifyManager = false
     @State private var speechVoices = SpeechController.chineseVoices()
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -64,6 +72,9 @@ struct SettingsPanel: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(fontMessage ?? "")
+        }
+        .sheet(isPresented: $showPurifyManager) {
+            PurifyRulesSheet(settings: settings, currentBookID: currentBookID)
         }
     }
 
@@ -414,6 +425,10 @@ struct SettingsPanel: View {
 
             Toggle("阅读时屏幕常亮", isOn: $settings.keepScreenOn)
                 .font(.subheadline)
+            #if os(iOS)
+            Toggle("音量键翻页", isOn: $settings.volumeKeyPaging)
+                .font(.subheadline)
+            #endif
         }
     }
 
@@ -489,9 +504,18 @@ struct SettingsPanel: View {
             Divider().opacity(0.4)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("正文净化与替换规则")
+                HStack {
+                    Text("正文净化与替换规则")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("管理净化规则 (\(settings.purifyRules.count))") {
+                        showPurifyManager = true
+                    }
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 TextField("输入屏蔽词，或使用 原词=>替换词 精准替换", text: $settings.blockWords, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(2...4)
@@ -982,6 +1006,282 @@ struct CacheSheet: View {
             #endif
             .toolbar {
                 Button("完成") { dismiss() }
+            }
+        }
+    }
+}
+
+// MARK: - 净化规则管理器
+
+struct PurifyRulesSheet: View {
+    @Bindable var settings: ReaderSettingsStore
+    var currentBookID: String = ""
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var editingRule: PurifyRuleItem?
+    @State private var isCreatingRule = false
+    @State private var sampleText = "本章未完，点击下一页继续阅读。\n这是正常的小说正文内容（请记住本书首发域名）。"
+    @State private var toastMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        addCommonPresets()
+                    } label: {
+                        Label("一键添加常见网文去广告预设", systemImage: "wand.and.stars")
+                    }
+                    HStack {
+                        Button {
+                            exportJSONToPasteboard()
+                        } label: {
+                            Label("复制 JSON 导出", systemImage: "doc.on.doc")
+                        }
+                        Spacer()
+                        Button {
+                            importJSONFromPasteboard()
+                        } label: {
+                            Label("粘贴 JSON 导入", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Section("规则列表（\(settings.purifyRules.count)）") {
+                    if settings.purifyRules.isEmpty {
+                        Text("暂无独立规则，可点右上角「+」新增或添加预设。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach($settings.purifyRules) { $rule in
+                            HStack(spacing: 10) {
+                                Toggle("", isOn: $rule.enabled)
+                                    .labelsHidden()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(rule.name.isEmpty ? rule.pattern : rule.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        if rule.isRegex {
+                                            Text("正则")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                        if !rule.scopeBookID.isEmpty {
+                                            Text(rule.scopeBookID == currentBookID ? "仅本书" : "指定书")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color.orange)
+                                        }
+                                    }
+                                    Text(rule.replacement.isEmpty ? "屏蔽：\(rule.pattern)" : "\(rule.pattern)  →  \(rule.replacement)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("编辑") {
+                                    editingRule = rule
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .onDelete { offsets in
+                            settings.purifyRules.remove(atOffsets: offsets)
+                        }
+                    }
+                }
+
+                Section("实时净化预览") {
+                    TextField("输入测试正文…", text: $sampleText, axis: .vertical)
+                        .lineLimit(2...5)
+                        .font(.caption)
+                    let cleaned = ChapterTextBuilder.plainParagraphs(
+                        sampleText,
+                        blockWords: settings.effectiveBlockWords(forBookID: currentBookID)
+                    )
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("预览结果")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(cleaned.isEmpty ? "（整段已被净化过滤）" : cleaned)
+                            .font(.caption)
+                            .foregroundStyle(cleaned.isEmpty ? .secondary : .primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .navigationTitle("净化规则")
+            #if os(iOS) || os(visionOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isCreatingRule = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .sheet(item: $editingRule) { rule in
+                PurifyRuleEditorSheet(
+                    initial: rule,
+                    currentBookID: currentBookID
+                ) { updated in
+                    if let idx = settings.purifyRules.firstIndex(where: { $0.id == updated.id }) {
+                        settings.purifyRules[idx] = updated
+                    }
+                }
+            }
+            .sheet(isPresented: $isCreatingRule) {
+                PurifyRuleEditorSheet(
+                    initial: PurifyRuleItem(name: "", pattern: ""),
+                    currentBookID: currentBookID
+                ) { created in
+                    settings.purifyRules.append(created)
+                }
+            }
+            .alert("净化规则", isPresented: Binding(
+                get: { toastMessage != nil },
+                set: { if !$0 { toastMessage = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(toastMessage ?? "")
+            }
+        }
+    }
+
+    private func addCommonPresets() {
+        let presets: [PurifyRuleItem] = [
+            PurifyRuleItem(name: "下一页继续阅读", pattern: "本章未完.*继续阅读.*", replacement: "", isRegex: true),
+            PurifyRuleItem(name: "首发域名提示", pattern: "请记住本书首发域名.*", replacement: "", isRegex: true),
+            PurifyRuleItem(name: "手机端阅读提示", pattern: "手机用户请浏览阅读.*", replacement: "", isRegex: true),
+            PurifyRuleItem(name: "求月票/推荐票尾注", pattern: "（本章完）", replacement: "", isRegex: false)
+        ]
+        var added = 0
+        for preset in presets {
+            if !settings.purifyRules.contains(where: { $0.pattern == preset.pattern && $0.isRegex == preset.isRegex }) {
+                settings.purifyRules.append(preset)
+                added += 1
+            }
+        }
+        toastMessage = added > 0 ? "已添加 \(added) 条常见网文去广告规则" : "常见预设规则均已存在"
+    }
+
+    private func exportJSONToPasteboard() {
+        guard let data = try? JSONEncoder().encode(settings.purifyRules),
+              let json = String(data: data, encoding: .utf8) else {
+            toastMessage = "导出失败"
+            return
+        }
+        #if os(iOS) || os(visionOS)
+        UIPasteboard.general.string = json
+        #elseif os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(json, forType: .string)
+        #endif
+        toastMessage = "已复制 \(settings.purifyRules.count) 条规则的 JSON 到剪贴板"
+    }
+
+    private func importJSONFromPasteboard() {
+        let raw: String?
+        #if os(iOS) || os(visionOS)
+        raw = UIPasteboard.general.string
+        #elseif os(macOS)
+        raw = NSPasteboard.general.string(forType: .string)
+        #endif
+        guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let data = text.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([PurifyRuleItem].self, from: data) else {
+            toastMessage = "剪贴板里没有有效的规则 JSON"
+            return
+        }
+        var added = 0
+        for var item in decoded {
+            if !settings.purifyRules.contains(where: { $0.pattern == item.pattern && $0.isRegex == item.isRegex && $0.scopeBookID == item.scopeBookID }) {
+                item.id = UUID()
+                settings.purifyRules.append(item)
+                added += 1
+            }
+        }
+        toastMessage = "成功导入 \(added) 条新规则"
+    }
+}
+
+private struct PurifyRuleEditorSheet: View {
+    var initial: PurifyRuleItem
+    var currentBookID: String
+    var onSave: (PurifyRuleItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String = ""
+    @State private var pattern: String = ""
+    @State private var replacement: String = ""
+    @State private var isRegex: Bool = false
+    @State private var onlyCurrentBook: Bool = false
+
+    init(initial: PurifyRuleItem, currentBookID: String, onSave: @escaping (PurifyRuleItem) -> Void) {
+        self.initial = initial
+        self.currentBookID = currentBookID
+        self.onSave = onSave
+        _name = State(initialValue: initial.name)
+        _pattern = State(initialValue: initial.pattern)
+        _replacement = State(initialValue: initial.replacement)
+        _isRegex = State(initialValue: initial.isRegex)
+        _onlyCurrentBook = State(initialValue: !initial.scopeBookID.isEmpty)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("规则内容") {
+                    TextField("规则名称（可选）", text: $name)
+                    TextField("匹配词或正则表达式", text: $pattern)
+                    TextField("替换为（留空表示屏蔽/删除）", text: $replacement)
+                    Toggle("使用正则表达式", isOn: $isRegex)
+                }
+                if !currentBookID.isEmpty {
+                    Section("生效范围") {
+                        Toggle("仅对当前书籍生效", isOn: $onlyCurrentBook)
+                    }
+                }
+            }
+            .navigationTitle(initial.pattern.isEmpty ? "新增规则" : "编辑规则")
+            #if os(iOS) || os(visionOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedPattern.isEmpty else { return }
+                        var updated = initial
+                        updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.pattern = trimmedPattern
+                        updated.replacement = replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+                        updated.isRegex = isRegex
+                        updated.scopeBookID = (onlyCurrentBook && !currentBookID.isEmpty) ? currentBookID : ""
+                        onSave(updated)
+                        dismiss()
+                    }
+                    .disabled(pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }
     }

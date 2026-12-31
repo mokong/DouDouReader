@@ -85,7 +85,7 @@ nonisolated enum SourceError: LocalizedError, Equatable {
     }
 }
 
-enum SourceURL {
+nonisolated enum SourceURL {
     /// 默认仅放行 https 与局域网 http；`allowInsecureHTTP` 为用户显式授权后才放行公网 http。
     static func parse(_ raw: String, allowInsecureHTTP: Bool = false) -> URL? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -479,7 +479,7 @@ enum BookCatalogs {
 }
 
 final class CatalogURLStub: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) private static let lock = NSLock()
+    nonisolated private static let lock = NSLock()
     nonisolated(unsafe) private static var routes: [String: (Int, Data)] = [:]
 
     nonisolated static func setRoutes(_ routes: [String: (Int, Data)]) {

@@ -6,13 +6,19 @@ import JavaScriptCore
 /// 香色 `params.nativeTool`。给书源脚本提供 MD5、缓存、Base64 和 AES 解密。
 @objc protocol XiangSeNativeToolExport: JSExport {
     func md5Encode(_ text: String) -> String
+    func sha1Encode(_ text: String) -> String
+    func sha256Encode(_ text: String) -> String
     func setCache(_ key: String, _ value: String)
     func getCache(_ key: String) -> String
     func deviceId() -> String
     func log(_ value: JSValue?)
     func stringByObject(_ value: JSValue?) -> String
+    func base64Encode(_ text: String) -> String
     func base64Decode(_ text: String) -> String
+    func urlEncode(_ text: String) -> String
+    func urlDecode(_ text: String) -> String
     func Base64DecodeToString(_ text: String, _ key: String, _ algorithm: String, _ iv: String) -> String
+    func dataByAesEncryptWithStringWithKeyWithIv(_ text: String, _ key: String, _ iv: String) -> String
     func dataByAesDecryptWithBase64StringWithKeyWithIv(_ text: String, _ key: String, _ iv: String) -> String
     func cookiesByUrl(_ url: String) -> [String]
     func XPathParserWithSource(_ html: String) -> XiangSeXPathParser
@@ -35,6 +41,16 @@ import JavaScriptCore
 
     func md5Encode(_ text: String) -> String {
         let digest = Insecure.MD5.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sha1Encode(_ text: String) -> String {
+        let digest = Insecure.SHA1.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sha256Encode(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -73,16 +89,43 @@ import JavaScriptCore
         return value.toString() ?? ""
     }
 
+    func base64Encode(_ text: String) -> String {
+        Data(text.utf8).base64EncodedString()
+    }
+
     func base64Decode(_ text: String) -> String {
         guard let data = Data(base64Encoded: text, options: [.ignoreUnknownCharacters]) else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+    }
+
+    func urlEncode(_ text: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text
+    }
+
+    func urlDecode(_ text: String) -> String {
+        text.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? text
     }
 
     func Base64DecodeToString(_ text: String, _ key: String, _ algorithm: String, _ iv: String) -> String {
-        if algorithm.uppercased().contains("AES") {
-            return dataByAesDecryptWithBase64StringWithKeyWithIv(text, key, iv)
+        let upper = algorithm.uppercased()
+        if upper.contains("AES") {
+            let useECB = upper.contains("ECB") || iv.isEmpty
+            guard let plain = Self.aesCBCDecrypt(base64: text, key: key, iv: iv, useECB: useECB) else { return "" }
+            return String(data: plain, encoding: .utf8) ?? ""
         }
         return base64Decode(text)
+    }
+
+    func dataByAesEncryptWithStringWithKeyWithIv(_ text: String, _ key: String, _ iv: String) -> String {
+        guard let cipher = Self.aesCrypt(
+            operation: CCOperation(kCCEncrypt),
+            input: Data(text.utf8),
+            key: key,
+            iv: iv,
+            useECB: false
+        ) else { return "" }
+        return cipher.base64EncodedString()
     }
 
     func dataByAesDecryptWithBase64StringWithKeyWithIv(_ text: String, _ key: String, _ iv: String) -> String {
@@ -100,25 +143,38 @@ import JavaScriptCore
         XiangSeXPathParser(html: html)
     }
 
-    /// AES/CBC/PKCS7。密钥和向量按 UTF-8 取 16/24/32 字节，不足时右侧补 0。
-    static func aesCBCDecrypt(base64: String, key: String, iv: String) -> Data? {
+    /// AES 加解密（默认 CBC/PKCS7；当 `useECB` 为 true 或 `iv` 为空时使用 ECB/PKCS7）。
+    static func aesCBCDecrypt(base64: String, key: String, iv: String, useECB: Bool = false) -> Data? {
         guard let cipher = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]) else { return nil }
+        return aesCrypt(operation: CCOperation(kCCDecrypt), input: cipher, key: key, iv: iv, useECB: useECB || iv.isEmpty)
+    }
+
+    private static func aesCrypt(
+        operation: CCOperation,
+        input: Data,
+        key: String,
+        iv: String,
+        useECB: Bool
+    ) -> Data? {
         let keyData = normalized(key, lengths: [kCCKeySizeAES128, kCCKeySizeAES192, kCCKeySizeAES256])
         let ivData = normalized(iv, lengths: [kCCBlockSizeAES128])
-        var output = Data(count: cipher.count + kCCBlockSizeAES128)
+        let options = useECB
+            ? CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding)
+            : CCOptions(kCCOptionPKCS7Padding)
+        var output = Data(count: input.count + kCCBlockSizeAES128)
         let outputCapacity = output.count
         var moved = 0
         let status = output.withUnsafeMutableBytes { outputBytes in
-            cipher.withUnsafeBytes { cipherBytes in
+            input.withUnsafeBytes { inputBytes in
                 keyData.withUnsafeBytes { keyBytes in
                     ivData.withUnsafeBytes { ivBytes in
                         CCCrypt(
-                            CCOperation(kCCDecrypt),
+                            operation,
                             CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionPKCS7Padding),
+                            options,
                             keyBytes.baseAddress, keyData.count,
-                            ivBytes.baseAddress,
-                            cipherBytes.baseAddress, cipher.count,
+                            useECB ? nil : ivBytes.baseAddress,
+                            inputBytes.baseAddress, input.count,
                             outputBytes.baseAddress, outputCapacity,
                             &moved
                         )
@@ -165,7 +221,7 @@ import JavaScriptCore
     init(node: HTMLNode) {
         self.content = node.allText
         self.tagName = node.tag
-        self.raw = node.allText
+        self.raw = node.outerHTML
         self.attributes = node.attributes
         super.init()
     }

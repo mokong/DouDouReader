@@ -11,20 +11,6 @@ nonisolated final class JSContextPool: @unchecked Sendable {
 
     private static let polyfillScript = """
     var console = { log: function() {} };
-    function atob(str) {
-        try {
-            return decodeURIComponent(escape(globalThis.atob ? globalThis.atob(str) : str));
-        } catch(e) {
-            return str;
-        }
-    }
-    function btoa(str) {
-        try {
-            return globalThis.btoa ? globalThis.btoa(unescape(encodeURIComponent(str))) : str;
-        } catch(e) {
-            return str;
-        }
-    }
     """
 
     private init() {}
@@ -37,13 +23,31 @@ nonisolated final class JSContextPool: @unchecked Sendable {
             return cached
         }
         guard let context = JSContext() else { return nil }
+        let atobBlock: @convention(block) (String) -> String = { input in
+            guard let data = Data(base64Encoded: input, options: [.ignoreUnknownCharacters]) else {
+                return ""
+            }
+            if let utf8 = String(data: data, encoding: .utf8) {
+                return utf8
+            }
+            return String(data: data, encoding: .isoLatin1) ?? ""
+        }
+        let btoaBlock: @convention(block) (String) -> String = { input in
+            Data(input.utf8).base64EncodedString()
+        }
+        context.setObject(atobBlock, forKeyedSubscript: "atob" as NSString)
+        context.setObject(btoaBlock, forKeyedSubscript: "btoa" as NSString)
         context.evaluateScript(Self.polyfillScript)
         return context
     }
 
     func giveBack(_ context: JSContext) {
+        if context.exception != nil {
+            context.exception = nil
+            return
+        }
         let undefined = JSValue(undefinedIn: context)
-        for key in ["result", "results", "baseUrl", "config", "params", "host"] {
+        for key in ["result", "results", "baseUrl", "config", "params", "host", "nativeTool"] {
             context.setObject(undefined, forKeyedSubscript: key as NSString)
         }
         lock.lock()
@@ -244,6 +248,55 @@ nonisolated final class HTMLNode: @unchecked Sendable {
             }
         }
         return HTMLMiniParser.decodeHTMLEntities(result).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let voidTags: Set<String> = [
+        "meta", "link", "br", "hr", "img", "input", "source", "wbr", "area", "col"
+    ]
+
+    /// 递归序列化标签、转义属性与子节点文本，供 `XiangSeXPathNode.raw` 使用。
+    var outerHTML: String {
+        if tag == "#text" {
+            return Self.escapeHTMLText(text)
+        }
+        if tag == "root" {
+            var out = Self.escapeHTMLText(text)
+            for child in children {
+                out += child.outerHTML
+            }
+            return out
+        }
+        var out = "<\(tag)"
+        for key in attributes.keys.sorted() {
+            if let value = attributes[key] {
+                out += " \(key)=\"\(Self.escapeHTMLAttribute(value))\""
+            }
+        }
+        if Self.voidTags.contains(tag), children.isEmpty, text.isEmpty {
+            out += " />"
+            return out
+        }
+        out += ">"
+        if !text.isEmpty {
+            out += Self.escapeHTMLText(text)
+        }
+        for child in children {
+            out += child.outerHTML
+        }
+        out += "</\(tag)>"
+        return out
+    }
+
+    private static func escapeHTMLText(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func escapeHTMLAttribute(_ raw: String) -> String {
+        escapeHTMLText(raw)
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     /// 获取自身属性或文本

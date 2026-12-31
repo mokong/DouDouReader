@@ -111,17 +111,14 @@ struct SourceBrowserView: View {
                 draft: draft,
                 catalog: activeCatalog as? any IncrementalBookCatalog,
                 onRead: { toc, chapterIndex in
-                    pendingDetail = nil
-                    Task {
-                        await openOrDownloadBook(
-                            title: draft.title,
-                            author: draft.author,
-                            bookID: draft.bookID,
-                            coverURL: draft.coverURL,
-                            toc: toc,
-                            openingIndex: chapterIndex
-                        )
-                    }
+                    await openBookFromDetail(
+                        title: draft.title,
+                        author: draft.author,
+                        bookID: draft.bookID,
+                        coverURL: draft.coverURL,
+                        toc: toc,
+                        openingIndex: chapterIndex
+                    )
                 },
                 onAddToShelf: { toc in
                     Task {
@@ -731,7 +728,7 @@ struct SourceBrowserView: View {
     /// 列表底部「加载更多」：追加下一页并按 book.id 去重。
     private func loadMoreDiscover() async {
         guard !discoverLoading, !loadingMore, hasMoreDiscover,
-              let entry = selectedEntry, let channel = currentChannel, let catalog = ruleCatalog else {
+              selectedEntry != nil, let channel = currentChannel, let catalog = ruleCatalog else {
             return
         }
         let generation = discoverGeneration
@@ -783,14 +780,37 @@ struct SourceBrowserView: View {
         }
     }
 
+    private func openBookFromDetail(
+        title: String,
+        author: String,
+        bookID: String,
+        coverURL: String,
+        toc: OnlineTOC?,
+        openingIndex: Int
+    ) async -> String? {
+        await openOrDownloadBook(
+            title: title,
+            author: author,
+            bookID: bookID,
+            coverURL: coverURL,
+            toc: toc,
+            openingIndex: openingIndex,
+            presentAlert: false,
+            beforeOpen: { pendingDetail = nil }
+        )
+    }
+
+    @discardableResult
     private func openOrDownloadBook(
         title: String,
         author: String,
         bookID: String,
         coverURL: String = "",
         toc: OnlineTOC? = nil,
-        openingIndex: Int = 0
-    ) async {
+        openingIndex: Int = 0,
+        presentAlert: Bool = true,
+        beforeOpen: (() -> Void)? = nil
+    ) async -> String? {
         addingID = bookID
         status = openingIndex > 0 ? "正在读取章节..." : "正在读取第一章..."
         defer {
@@ -806,13 +826,15 @@ struct SourceBrowserView: View {
                 existing.coverURL = coverURL
                 try? modelContext.save()
             }
+            beforeOpen?()
             onOpen(existing.id)
-            return
+            return nil
         }
 
         guard let catalog = activeCatalog as? IncrementalBookCatalog else {
-            errorText = "这个书源不能按章阅读"
-            return
+            let message = "这个书源不能按章阅读"
+            if presentAlert { errorText = message }
+            return message
         }
 
         do {
@@ -825,9 +847,13 @@ struct SourceBrowserView: View {
                 toc: toc,
                 openingIndex: openingIndex
             )
+            beforeOpen?()
             onOpen(imported.book.id)
+            return nil
         } catch {
-            errorText = error.localizedDescription
+            let message = error.localizedDescription
+            if presentAlert { errorText = message }
+            return message
         }
     }
 
@@ -1221,6 +1247,7 @@ struct SourceManagerView: View {
     @State private var testAlert = false
     @State private var editingRecord: SourceRecord?
     @State private var detailRecord: SourceRecord?
+    @State private var loginRecord: SourceRecord?
     @State private var importingLocalFile = false
     @State private var sourceSearch = ""
     @State private var checkStatuses: [UUID: SourceCheckStatus] = [:]
@@ -1395,6 +1422,13 @@ struct SourceManagerView: View {
         .sheet(item: $detailRecord) { record in
             SourceDetailSheet(record: record)
         }
+        .sheet(item: $loginRecord) { record in
+            if let url = SourceURL.parse(record.baseURL, allowInsecureHTTP: true) ?? URL(string: record.baseURL) {
+                SourceWebLoginSheet(url: url, title: "\(record.name) · 登录验证")
+            } else {
+                Text("该书源地址无效，无法打开网页。").padding()
+            }
+        }
     }
 
     @ViewBuilder
@@ -1484,6 +1518,7 @@ struct SourceManagerView: View {
                         testingID = source.id
                         Task { await testSource(source: source) }
                     } label: { Label("测试搜索", systemImage: "waveform.magnifyingglass") }
+                    Button { loginRecord = source } label: { Label("网页登录 / 验证", systemImage: "person.badge.key") }
                     Button { editingRecord = source } label: { Label("编辑规则", systemImage: "pencil") }
                     Button { detailRecord = source } label: { Label("查看详情", systemImage: "doc.text") }
                     Button {

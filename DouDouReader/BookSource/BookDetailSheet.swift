@@ -17,7 +17,7 @@ struct BookDetailDraft: Identifiable, Equatable {
 struct BookDetailSheet: View {
     var draft: BookDetailDraft
     var catalog: (any IncrementalBookCatalog)?
-    var onRead: (OnlineTOC?, Int) -> Void
+    var onRead: (OnlineTOC?, Int) async -> String?
     var onAddToShelf: ((OnlineTOC?) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -26,6 +26,8 @@ struct BookDetailSheet: View {
     @State private var errorText: String?
     @State private var descending = false
     @State private var addedToShelf = false
+    @State private var openingIndex: Int?
+    @State private var openError: String?
 
     private var ascendingChapters: [RemoteChapterRef] {
         guard let toc else { return [] }
@@ -80,15 +82,27 @@ struct BookDetailSheet: View {
                         }
 
                         Button {
-                            onRead(toc, 0)
+                            triggerRead(index: 0)
                         } label: {
-                            Text("开始阅读")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                            HStack(spacing: 8) {
+                                if openingIndex == 0 {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                                Text(openingIndex == 0 ? "正在打开..." : "开始阅读")
+                            }
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(loading || ascendingChapters.isEmpty)
+                        .disabled(loading || ascendingChapters.isEmpty || openingIndex != nil)
+                    }
+
+                    if let openError {
+                        Text(openError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
                     }
 
                     if loading {
@@ -115,7 +129,7 @@ struct BookDetailSheet: View {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(displayed, id: \.index) { item in
                                 Button {
-                                    onRead(toc, item.index)
+                                    triggerRead(index: item.index)
                                 } label: {
                                     HStack {
                                         Text(item.chapter.title)
@@ -123,14 +137,20 @@ struct BookDetailSheet: View {
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                                         Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
+                                        if openingIndex == item.index {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        } else {
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
                                     }
                                     .padding(.vertical, 10)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(openingIndex != nil)
                                 Divider()
                             }
                         }
@@ -148,6 +168,19 @@ struct BookDetailSheet: View {
                 }
             }
             .task { await loadTOC() }
+        }
+    }
+
+    private func triggerRead(index: Int) {
+        guard openingIndex == nil else { return }
+        openingIndex = index
+        openError = nil
+        Task {
+            let err = await onRead(toc, index)
+            if let err, !err.isEmpty {
+                openError = err
+            }
+            openingIndex = nil
         }
     }
 

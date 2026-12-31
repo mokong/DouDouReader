@@ -30,6 +30,7 @@ private nonisolated struct PreparedBook: Sendable {
     var correctedChapterList: String?
     var progress: BookProgressPatch?
     var migratedChapterCount: Int?
+    var diskCachedIndices: Set<Int> = []
 }
 
 /// 读文件、拆章、对齐缓存都在主线程之外做完，阅读页只负责挂上结果。
@@ -56,9 +57,20 @@ private nonisolated enum BookOpenPreparation {
             ? nil
             : RemoteChapterList.encode(remoteChapters)
         let hadPersistedIndex = StoredChapters.persistedIndexExists(fileName: snapshot.fileName)
-        var items = StoredChapters.load(fileName: snapshot.fileName)
+        var diskIndices: Set<Int> = []
+        var items: [StoredChapter]
+        if hadPersistedIndex {
+            let indexMap = StoredChapters.loadIndex(fileName: snapshot.fileName)
+            diskIndices = Set(indexMap.keys)
+            items = StoredChapters.loadWindow(fileName: snapshot.fileName, around: snapshot.chapterIndex, radius: 8)
+            if items.isEmpty, let firstAvailable = diskIndices.min() {
+                items = StoredChapters.loadWindow(fileName: snapshot.fileName, around: firstAvailable, radius: 8)
+            }
+        } else {
+            items = StoredChapters.load(fileName: snapshot.fileName)
+        }
         var migratedCount: Int?
-        if items.isEmpty {
+        if items.isEmpty && diskIndices.isEmpty {
             var migrated = StoredChapters.migrated(from: text, fallbackTitle: snapshot.title)
             migrated = migrated.filter { $0.index < remoteChapters.count }
             if !migrated.isEmpty {
@@ -69,6 +81,7 @@ private nonisolated enum BookOpenPreparation {
         }
         // 书源目录顺序归一后，按章节标题把已缓存章节重对到新目录下标。
         items = StoredChapters.remap(items, onto: remoteChapters)
+        diskIndices.formUnion(items.map(\.index))
         var start = snapshot.utf16Offset
         var progress: BookProgressPatch?
         if !hadPersistedIndex, !items.isEmpty {
@@ -101,7 +114,8 @@ private nonisolated enum BookOpenPreparation {
             remoteChapters: remoteChapters,
             correctedChapterList: corrected,
             progress: progress,
-            migratedChapterCount: migratedCount
+            migratedChapterCount: migratedCount,
+            diskCachedIndices: diskIndices
         )
     }
 }
@@ -156,6 +170,8 @@ struct ReaderScreen: View {
     @State private var cachedCatalogSourceID: String?
     /// 已静默预取过的远端章节 index 集合，避免重复并发抓取。
     @State private var prefetchedRemoteIndices: Set<Int> = []
+    /// 磁盘上已缓存的远端章节 index 集合（懒加载时避免全本正文进内存）。
+    @State private var diskCachedIndices: Set<Int> = []
     @State private var showSourceSwitch = false
     @State private var switchChapterTitle = ""
     @State private var showCache = false
@@ -334,6 +350,16 @@ struct ReaderScreen: View {
                 }
             }
             #endif
+            #if os(iOS)
+            .background {
+                VolumeKeyMonitorView(
+                    isEnabled: settings.volumeKeyPaging,
+                    isSuspended: engine.speech.isActive
+                ) { delta in
+                    engine.go(delta: delta)
+                }
+            }
+            #endif
         }
         .ignoresSafeArea()
         .background(theme.background.color.ignoresSafeArea())
@@ -368,7 +394,7 @@ struct ReaderScreen: View {
             CatalogSheet(
                 engine: engine,
                 remoteTitles: remoteChapterTitles,
-                loadedIndices: Set(engine.chapters.map(\.remoteIndex)),
+                loadedIndices: Set(engine.chapters.map(\.remoteIndex)).union(diskCachedIndices),
                 status: catalogStatus,
                 errorMessage: catalogError,
                 refreshNote: catalogRefreshNote,
@@ -425,7 +451,7 @@ struct ReaderScreen: View {
             #endif
         }
         .sheet(isPresented: $showSettings) {
-            SettingsPanel(settings: settings)
+            SettingsPanel(settings: settings, currentBookID: effectiveBookID)
                 #if os(iOS) || os(visionOS)
                 .presentationDetents([.height(355), .large])
                 .presentationBackgroundInteraction(.enabled(upThrough: .height(355)))
@@ -434,7 +460,7 @@ struct ReaderScreen: View {
         }
         .sheet(isPresented: $showCache) {
             CacheSheet(
-                downloaded: engine.chapters.count,
+                downloaded: Set(engine.chapters.map(\.remoteIndex)).union(diskCachedIndices).count,
                 total: max(engine.remoteChapterCount, engine.chapters.count),
                 running: cacheRunning,
                 fraction: cacheFraction,
@@ -488,17 +514,34 @@ struct ReaderScreen: View {
     private func pageBody(_ engine: ReaderEngine, theme: ReadingTheme, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
         let _ = engine.layoutRevision
         #if os(iOS) || os(visionOS)
-        ReaderContainer(
-            engine: engine,
-            settings: settings,
-            theme: theme,
-            safeTop: safeTop,
-            safeBottom: safeBottom,
-            onSearchSelectedText: { query in
-                searchInitialQuery = query
-                showSearch = true
-            }
-        )
+        if settings.pageMode == .vertical {
+            ContinuousScrollReader(
+                engine: engine,
+                settings: settings,
+                theme: theme,
+                safeTop: safeTop,
+                safeBottom: safeBottom,
+                onSearchSelectedText: { query in
+                    searchInitialQuery = query
+                    showSearch = true
+                },
+                onSwitchSource: canSwitchSource ? {
+                    presentSourceSwitch(preferring: engine.currentTitle)
+                } : nil
+            )
+        } else {
+            ReaderContainer(
+                engine: engine,
+                settings: settings,
+                theme: theme,
+                safeTop: safeTop,
+                safeBottom: safeBottom,
+                onSearchSelectedText: { query in
+                    searchInitialQuery = query
+                    showSearch = true
+                }
+            )
+        }
         #else
         MacPageView(
             engine: engine,
@@ -1335,6 +1378,7 @@ struct ReaderScreen: View {
         }
         remoteChapterTitles = prepared.remoteTitles
         cachedRemoteChapters = prepared.remoteChapters
+        diskCachedIndices = prepared.diskCachedIndices
         let created = ReaderEngine(
             preparedText: prepared.text,
             chapters: prepared.chapters,
@@ -1373,7 +1417,7 @@ struct ReaderScreen: View {
                 }
             }
         }
-        created.applySettings(settings, interfaceDark: deviceColorScheme == .dark)
+        created.applySettings(settings, interfaceDark: deviceColorScheme == .dark, bookID: effectiveBookID)
         engine = created
         updateIdleTimer()
         prefetchNextChapterIfNeeded(engine: created)
@@ -1603,6 +1647,17 @@ struct ReaderScreen: View {
             engine.noteNextChapterFailed()
             return false
         }
+        // 发起网络请求前先检查磁盘单章缓存，命中则零网络秒开
+        if let cached = StoredChapters.loadSingle(fileName: book.fileName, index: index),
+           engine.insertRemoteChapter(remoteIndex: index, title: cached.title, body: cached.body) {
+            diskCachedIndices.insert(index)
+            if jumpAfter, generation == nil || generation == catalogGeneration {
+                engine.jumpToRemote(index)
+            } else if !jumpAfter {
+                prefetchBufferChaptersIfNeeded(engine: engine)
+            }
+            return true
+        }
         if generation != nil {
             let rawTitle = chapters[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = rawTitle.isEmpty ? "第 \(index + 1) 章" : rawTitle
@@ -1635,6 +1690,7 @@ struct ReaderScreen: View {
             }
             // 只落这一章的正文文件并追加一行索引，不再整写整本正文与整份 sidecar。
             try StoredChapters.upsert(fileName: book.fileName, index: index, title: normalizedTitle, body: body)
+            diskCachedIndices.insert(index)
             book.loadedChapterCount = engine.chapters.count
             book.totalUTF16 = engine.totalUTF16
             if !allowConcurrent {
@@ -1887,8 +1943,12 @@ struct ReaderScreen: View {
     }
     #endif
 
+    private var effectiveBookID: String {
+        book.remoteBookID.isEmpty ? book.id.uuidString : book.remoteBookID
+    }
+
     private func sync(_ engine: ReaderEngine) {
-        engine.applySettings(settings, interfaceDark: deviceColorScheme == .dark)
+        engine.applySettings(settings, interfaceDark: deviceColorScheme == .dark, bookID: effectiveBookID)
         updateIdleTimer()
     }
 

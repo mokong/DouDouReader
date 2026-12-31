@@ -82,8 +82,17 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        cancelCoverPanSession()
         cancelSettleWatchdog()
         navigationController?.interactivePopGestureRecognizer?.isEnabled = true
+    }
+
+    private func cancelCoverPanSession() {
+        if let session = coverPanSession {
+            session.containerView.removeFromSuperview()
+            coverPanSession = nil
+            flow.endInteractive()
+        }
     }
 
     func sync() {
@@ -187,17 +196,15 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         let host = pageController.view!
         let width = max(host.bounds.width, 1)
         let oldSnapshot = host.snapshotView(afterScreenUpdates: false)
-        pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
 
         guard let oldSnapshot else {
+            pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
             finishAnimated()
             return
         }
 
         let shadowOverlay = UIView(frame: host.bounds)
         shadowOverlay.isUserInteractionEnabled = false
-        oldSnapshot.frame = shadowOverlay.bounds
-        shadowOverlay.addSubview(oldSnapshot)
         shadowOverlay.layer.shadowColor = UIColor.black.cgColor
         shadowOverlay.layer.shadowOpacity = theme.isDark ? 0.48 : 0.22
         shadowOverlay.layer.shadowRadius = 10
@@ -205,6 +212,9 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         shadowOverlay.layer.shadowPath = UIBezierPath(rect: shadowOverlay.bounds).cgPath
 
         if direction == .forward {
+            pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
+            oldSnapshot.frame = shadowOverlay.bounds
+            shadowOverlay.addSubview(oldSnapshot)
             host.addSubview(shadowOverlay)
             UIView.animate(
                 withDuration: 0.22,
@@ -217,17 +227,13 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
                 self?.finishAnimated()
             }
         } else {
-            // 反向覆盖：新页从左侧滑入，底下垫旧页快照
-            guard let newSnapshot = host.snapshotView(afterScreenUpdates: true) else {
-                finishAnimated()
-                return
-            }
-            oldSnapshot.removeFromSuperview()
+            // 反向覆盖：在 setViewControllers 之前将 oldSnapshot 垫底，targetVC.view 完成排版后直接滑入
             oldSnapshot.frame = host.bounds
             host.addSubview(oldSnapshot)
 
-            shadowOverlay.addSubview(newSnapshot)
-            newSnapshot.frame = shadowOverlay.bounds
+            targetVC.view.frame = shadowOverlay.bounds
+            shadowOverlay.addSubview(targetVC.view)
+            targetVC.view.layoutIfNeeded()
             shadowOverlay.transform = CGAffineTransform(translationX: -width, y: 0)
             host.addSubview(shadowOverlay)
 
@@ -238,6 +244,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
             ) {
                 shadowOverlay.transform = .identity
             } completion: { [weak self] _ in
+                pageController.setViewControllers([targetVC], direction: .reverse, animated: false, completion: nil)
                 oldSnapshot.removeFromSuperview()
                 shadowOverlay.removeFromSuperview()
                 self?.finishAnimated()
@@ -451,8 +458,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
     }
 
     private func installPageController(_ mode: PageTurnMode) {
-        coverPanSession?.containerView.removeFromSuperview()
-        coverPanSession = nil
+        cancelCoverPanSession()
         coverPanGesture = nil
         if let pageController {
             pageController.willMove(toParent: nil)
@@ -759,6 +765,16 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
             visible?.setHighlight(self?.engine.highlightRange, color: self?.highlightColor ?? .clear)
             self?.onSearchSelectedText?(hit.text)
         })
+        #if os(iOS)
+        sheet.addAction(UIAlertAction(title: "查词典", style: .default) { [weak visible, weak self] _ in
+            visible?.setHighlight(self?.engine.highlightRange, color: self?.highlightColor ?? .clear)
+            let trimmed = hit.text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            let lookupTerm = trimmed.count > 24 ? String(trimmed.prefix(24)) : (trimmed.isEmpty ? hit.text : trimmed)
+            guard !lookupTerm.isEmpty else { return }
+            let refVC = UIReferenceLibraryViewController(term: lookupTerm)
+            self?.present(refVC, animated: true)
+        })
+        #endif
         sheet.addAction(UIAlertAction(title: "净化此句广告词", style: .destructive) { [weak visible, weak self] _ in
             visible?.setHighlight(self?.engine.highlightRange, color: self?.highlightColor ?? .clear)
             self?.settings.appendBlockWord(hit.text)

@@ -4291,5 +4291,68 @@ enum LogicChecks {
         if r1 != ["alpha_1"] || r2 != ["CLEAN_beta"] {
             errors.append("JSContextPool 全局变量隔离失败: r1=\(r1) r2=\(r2)")
         }
+
+        // 5. JSC 原生 atob/btoa 真实可用（非空操作）
+        let b64Result = RuleJSEvaluator.evaluate(script: "return atob(btoa('香色闺阁123'));", input: [""])
+        if b64Result != ["香色闺阁123"] {
+            errors.append("JSC 原生 atob/btoa 编解码失败: \(b64Result)")
+        }
+
+        // 6. XiangSeNativeTool 新增 API 与 XPathNode.raw
+        let tool = XiangSeNativeTool()
+        if tool.base64Encode("doudou") != "ZG91ZG91" || tool.base64Decode("ZG91ZG91") != "doudou" {
+            errors.append("XiangSeNativeTool.base64Encode 异常")
+        }
+        if tool.sha256Encode("abc").count != 64 || tool.sha1Encode("abc").count != 40 {
+            errors.append("XiangSeNativeTool 哈希长度异常")
+        }
+        let aesEncrypted = tool.dataByAesEncryptWithStringWithKeyWithIv("香色测试正文", "1234567890123456", "1234567890123456")
+        let aesDecrypted = tool.dataByAesDecryptWithBase64StringWithKeyWithIv(aesEncrypted, "1234567890123456", "1234567890123456")
+        if aesEncrypted.isEmpty || aesDecrypted != "香色测试正文" {
+            errors.append("XiangSeNativeTool AES 加解密往返失败: \(aesDecrypted)")
+        }
+        let parsedRaw = tool.XPathParserWithSource("<div class=\"box\"><span>hi</span></div>").queryWithXPath("//div").first?.raw ?? ""
+        if !parsedRaw.contains("<div") || !parsedRaw.contains("<span>hi</span>") {
+            errors.append("XiangSeXPathNode.raw 未返回原始 HTML: \(parsedRaw)")
+        }
+
+        // 7. PurifyRuleItem 作用域与开关合并
+        let purifyStore = ReaderSettingsStore(loadSaved: false)
+        purifyStore.blockWords = "广告甲"
+        purifyStore.purifyRules = [
+            PurifyRuleItem(name: "全局替换", pattern: "旧词", replacement: "新词", isRegex: false, enabled: true, scopeBookID: ""),
+            PurifyRuleItem(name: "单书正则", pattern: "PS[:：].*", replacement: "", isRegex: true, enabled: true, scopeBookID: "book-A"),
+            PurifyRuleItem(name: "已禁用", pattern: "禁用词", replacement: "", isRegex: false, enabled: false, scopeBookID: "")
+        ]
+        let mergedA = purifyStore.effectiveBlockWords(forBookID: "book-A")
+        let mergedB = purifyStore.effectiveBlockWords(forBookID: "book-B")
+        if !mergedA.contains("广告甲") || !mergedA.contains("旧词=>新词") || !mergedA.contains("re:PS[:：].*=>") || mergedA.contains("禁用词") {
+            errors.append("PurifyRuleItem 合并结果(book-A)异常: \(mergedA)")
+        }
+        if mergedB.contains("re:PS[:：].*=>") {
+            errors.append("PurifyRuleItem 单书规则泄露到其他书籍: \(mergedB)")
+        }
+
+        // 8. StoredChapters 滑动窗口懒加载
+        let tempBookFile = "selftest_window_\(UUID().uuidString).txt"
+        defer { StoredChapters.delete(fileName: tempBookFile) }
+        let sampleChapters = (0..<25).map { StoredChapter(index: $0, title: "第\($0 + 1)章", body: "正文\($0)") }
+        do {
+            try StoredChapters.save(fileName: tempBookFile, chapters: sampleChapters)
+            let indexMap = StoredChapters.loadIndex(fileName: tempBookFile)
+            let window = StoredChapters.loadWindow(fileName: tempBookFile, around: 12, radius: 3)
+            let single = StoredChapters.loadSingle(fileName: tempBookFile, index: 20)
+            if indexMap.count != 25 {
+                errors.append("StoredChapters.loadIndex 数量异常: \(indexMap.count)")
+            }
+            if window.map(\.index) != [9, 10, 11, 12, 13, 14, 15] {
+                errors.append("StoredChapters.loadWindow 窗口章节异常: \(window.map(\.index))")
+            }
+            if single?.body != "正文20" {
+                errors.append("StoredChapters.loadSingle 读取异常: \(String(describing: single))")
+            }
+        } catch {
+            errors.append("StoredChapters 窗口懒加载测试抛错: \(error)")
+        }
     }
 }

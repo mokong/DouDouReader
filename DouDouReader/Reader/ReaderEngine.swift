@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import Observation
 
-struct ReaderPosition: Equatable, Sendable {
+nonisolated struct ReaderPosition: Equatable, Sendable {
     var chapterIndex: Int
     var pageIndex: Int
     /// 停在章节交界、等待这一章下载时使用。空表示正在读正文。
@@ -163,6 +163,13 @@ final class ReaderEngine {
         let upper = min(max(lower, chapter.bodyEnd), total)
         return sourceText.substring(with: NSRange(location: lower, length: upper - lower))
     }
+
+    func chapterBody(at chapterIndex: Int) -> String {
+        guard chapters.indices.contains(chapterIndex) else { return "" }
+        return chapterText(chapters[chapterIndex])
+    }
+
+    var currentAppliedLayout: LayoutSnapshot { appliedLayout }
 
     var isEnd: Bool { position.chapterIndex >= chapters.count && position.boundaryRemote == nil }
 
@@ -414,8 +421,8 @@ final class ReaderEngine {
         relayoutKeepingOffset()
     }
 
-    func applySettings(_ settings: ReaderSettingsStore, interfaceDark: Bool) {
-        let snapshot = settings.layoutSnapshot(interfaceDark: interfaceDark)
+    func applySettings(_ settings: ReaderSettingsStore, interfaceDark: Bool, bookID: String = "") {
+        let snapshot = settings.layoutSnapshot(interfaceDark: interfaceDark, bookID: bookID)
         guard snapshot != appliedLayout else { return }
         appliedLayout = snapshot
         relayoutKeepingOffset()
