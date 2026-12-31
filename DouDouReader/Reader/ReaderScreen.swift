@@ -321,7 +321,7 @@ struct ReaderScreen: View {
             .overlay {
                 if engine.isChapterLoadFailed || engine.showEndActions {
                     chapterFailureActions(engine, theme: theme)
-                        .offset(y: 44)
+                        .offset(y: 72)
                 } else if scrubbingChapter {
                     scrubHUD(engine, theme: theme)
                 } else if brightnessGestureActive {
@@ -1448,6 +1448,7 @@ struct ReaderScreen: View {
             startOffset: prepared.startOffset,
             settings: settings
         )
+        created.remoteChapterTitles = prepared.remoteTitles
         let saver = ProgressSaver { try? modelContext.save() }
         progressSaver = saver
         created.onProgress = { chapter, offset, title in
@@ -1550,6 +1551,7 @@ struct ReaderScreen: View {
                 book.remoteChapterList = RemoteChapterList.encode(aligned)
                 cachedRemoteChapters = aligned
                 remoteChapterTitles = aligned.map(\.title)
+                engine.remoteChapterTitles = remoteChapterTitles
                 engine.remoteChapterCount = aligned.count
                 try? modelContext.save()
                 let added = aligned.count - RemoteChapterList.normalizedAscending(oldList).count
@@ -1596,6 +1598,7 @@ struct ReaderScreen: View {
             book.remoteChapterList = RemoteChapterList.encode(fresh)
             cachedRemoteChapters = fresh
             remoteChapterTitles = fresh.map(\.title)
+            engine.remoteChapterTitles = remoteChapterTitles
             engine.remoteChapterCount = fresh.count
             try? modelContext.save()
             engine.catalogRefreshing = false
@@ -1629,6 +1632,19 @@ struct ReaderScreen: View {
 
         let upper = min(remoteList.count - 1, currentRemote + settings.prefetchChapterCount)
         guard currentRemote + 1 <= upper else { return }
+
+        // 接近本章末尾（最后 2 页）时，若下一章此前预取失败过，自动允许立即重试一次。
+        let nearChapterEnd: Bool = {
+            guard let laid = engine.layout(for: chapterIndex) else { return false }
+            return !laid.mayHaveMoreContent && engine.position.pageIndex >= max(0, laid.pageCount - 2)
+        }()
+        if nearChapterEnd {
+            let nextRemote = currentRemote + 1
+            if !engine.chapters.contains(where: { $0.remoteIndex == nextRemote }),
+               inFlightChapterTasks[nextRemote] == nil {
+                prefetchedRemoteIndices.remove(nextRemote)
+            }
+        }
 
         for targetRemote in (currentRemote + 1)...upper {
             guard inFlightPrefetchIndices.count < 2 else { break }
@@ -1806,10 +1822,11 @@ struct ReaderScreen: View {
                 return true
             } catch {
                 guard reportFailure else { return false }
-                engine.noteNextChapterFailed()
+                let message = (error as? LocalizedError)?.errorDescription ?? ""
+                let displayMessage = message.isEmpty ? "网络或书源异常，请重试或换源" : message
+                engine.noteNextChapterFailed(reason: displayMessage)
                 if generation != nil {
-                    let message = (error as? LocalizedError)?.errorDescription ?? ""
-                    catalogError = message.isEmpty ? "这一章加载失败" : message
+                    catalogError = displayMessage
                 }
                 return false
             }

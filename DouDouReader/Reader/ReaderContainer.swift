@@ -40,6 +40,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
     private var textRect: CGRect = .zero
     private var displayed = ReaderPosition(chapterIndex: -1, pageIndex: 0)
     private var appliedRevision = -1
+    private var appliedNeighborRevision = -1
     private var appliedMode: PageTurnMode?
     private var linkedGestureCount = -1
     private var syncing = false
@@ -111,6 +112,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         guard let pageController else { return }
         pageController.view.backgroundColor = theme.background.platform
         let revision = engine.layoutRevision
+        let neighborRevision = engine.neighborCacheRevision
         let target = engine.position
         if displayed != target || appliedRevision != revision {
             // 程序化翻页（点按、自动翻页、朗读推进）的动画意图在这里收口：
@@ -120,14 +122,19 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
             let wantsAnimation = engine.animateNextTurn
                 && PageTurnFlow.programmaticAnimationAllowed(for: mode)
                 && displayed.chapterIndex >= 0
+            let wantsDissolve = engine.dissolveNextTurn && displayed.chapterIndex >= 0
             engine.animateNextTurn = false
+            engine.dissolveNextTurn = false
             if case .apply(let animated) = flow.request(target, revision: revision, animated: wantsAnimation) {
-                apply(target, revision: revision, animated: animated, in: pageController)
+                apply(target, revision: revision, animated: animated, dissolve: wantsDissolve, in: pageController)
             }
         } else if let visible = pageController.viewControllers?.first as? PageContentController {
             visible.apply(textRect: textRect, theme: theme, fontName: settings.fontName)
             if visible.position == engine.position {
                 visible.setHighlight(engine.highlightRange, color: highlightColor)
+            }
+            if appliedNeighborRevision != neighborRevision {
+                invalidateNeighborCacheIfNeeded(visible: visible, neighborRevision: neighborRevision, in: pageController)
             }
         }
         updateForeignGestures()
@@ -145,6 +152,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         revision: Int,
         animated: Bool,
         force: Bool = false,
+        dissolve: Bool = false,
         in pageController: UIPageViewController
     ) {
         // 只是排版版本变了、页没变（在线书预取成功、后台排完整章都会这样）：
@@ -155,9 +163,17 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
             appliedRevision = revision
             let laid = engine.layout(forChapter: target.chapterIndex, coveringPage: target.pageIndex)
             visible.refresh(layout: laid, textRect: textRect, theme: theme, fontName: settings.fontName)
+            if engine.isTerminal(target) {
+                visible.refreshTerminal(
+                    title: engine.terminalTitle(for: target),
+                    detail: engine.terminalDetail(for: target),
+                    isLoading: engine.terminalIsLoading(for: target)
+                )
+            }
             if visible.position == engine.position {
                 visible.setHighlight(engine.highlightRange, color: highlightColor)
             }
+            invalidateNeighborCacheIfNeeded(visible: visible, neighborRevision: engine.neighborCacheRevision, in: pageController)
             return
         }
         // 转场收尾时内部排队滚动会先停在 0 / 两页宽，再异步回中到一页宽。
@@ -170,9 +186,20 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         let direction = direction(from: displayed, to: target)
         displayed = target
         appliedRevision = revision
+        appliedNeighborRevision = engine.neighborCacheRevision
         let targetVC = makePage(target)
         guard animated else {
-            pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
+            if dissolve {
+                UIView.transition(
+                    with: pageController.view,
+                    duration: 0.2,
+                    options: [.transitionCrossDissolve, .allowUserInteraction]
+                ) {
+                    pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
+                }
+            } else {
+                pageController.setViewControllers([targetVC], direction: direction, animated: false, completion: nil)
+            }
             return
         }
         flow.beginAnimated()
@@ -516,6 +543,26 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
         return (max(proposedTop, extraTop, 0), max(proposedBottom, extraBottom, 0))
     }
 
+    /// 后台预取完相邻章后，如果读者正停在章末/章首边界附近，清空 UIPageViewController 已缓存的占位邻页，
+    /// 避免下一章已就绪但往右滑仍先撞进「正在加载下一章」占位页。
+    private func invalidateNeighborCacheIfNeeded(
+        visible: PageContentController,
+        neighborRevision: Int,
+        in pageController: UIPageViewController
+    ) {
+        guard appliedNeighborRevision != neighborRevision else { return }
+        guard !flow.isBusy, !isFingerDown, pagerAtRest else { return }
+        appliedNeighborRevision = neighborRevision
+        guard !engine.isTerminal(visible.position) else { return }
+        let atChapterStart = visible.position.pageIndex == 0
+        let atChapterEnd: Bool = {
+            guard let laid = engine.layout(for: visible.position.chapterIndex) else { return false }
+            return !laid.mayHaveMoreContent && visible.position.pageIndex >= laid.pageCount - 1
+        }()
+        guard atChapterStart || atChapterEnd else { return }
+        pageController.setViewControllers([visible], direction: .forward, animated: false, completion: nil)
+    }
+
     private func makePage(_ position: ReaderPosition) -> PageContentController {
         let terminal = engine.isTerminal(position)
         // 按页取排版：首屏分页可能还没排到这一页，续排也比画空白页好。
@@ -528,6 +575,7 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
             terminal: terminal,
             terminalTitle: engine.terminalTitle(for: position),
             terminalDetail: engine.terminalDetail(for: position),
+            terminalLoading: terminal ? engine.terminalIsLoading(for: position) : false,
             fontName: settings.fontName
         )
         if position == engine.position {
@@ -793,9 +841,12 @@ final class ReaderPagesController: UIViewController, UIPageViewControllerDataSou
 final class PageContentController: UIViewController {
     let position: ReaderPosition
     private let canvas = PageCanvas()
+    private let terminalStack = UIStackView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
     private let titleLabel = UILabel()
     private let detailLabel = UILabel()
     private let terminal: Bool
+    private var terminalLoading: Bool
     private var textRect: CGRect
 
     init(
@@ -806,23 +857,43 @@ final class PageContentController: UIViewController {
         terminal: Bool,
         terminalTitle: String,
         terminalDetail: String,
+        terminalLoading: Bool = false,
         fontName: String
     ) {
         self.position = position
         self.terminal = terminal
+        self.terminalLoading = terminalLoading
         self.textRect = textRect
         super.init(nibName: nil, bundle: nil)
         canvas.chapterLayout = chapterLayout
         canvas.pageIndex = position.pageIndex
         canvas.isHidden = terminal
+
+        terminalStack.axis = .vertical
+        terminalStack.alignment = .center
+        terminalStack.spacing = 10
+        terminalStack.translatesAutoresizingMaskIntoConstraints = false
+        terminalStack.isHidden = !terminal
+
+        spinner.hidesWhenStopped = true
+
         titleLabel.text = terminalTitle
         titleLabel.textAlignment = .center
-        titleLabel.font = PlatformFont.make(name: fontName, size: 22, bold: true)
+        titleLabel.numberOfLines = 2
+        titleLabel.font = PlatformFont.make(name: fontName, size: 20, bold: true)
+
         detailLabel.text = terminalDetail
         detailLabel.textAlignment = .center
-        detailLabel.font = PlatformFont.make(name: fontName, size: 15)
-        titleLabel.isHidden = !terminal
-        detailLabel.isHidden = !terminal || terminalDetail.isEmpty
+        detailLabel.numberOfLines = 3
+        detailLabel.font = PlatformFont.make(name: fontName, size: 14)
+        detailLabel.isHidden = terminalDetail.isEmpty
+
+        if terminalLoading {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+
         apply(textRect: textRect, theme: theme, fontName: fontName)
     }
 
@@ -831,15 +902,22 @@ final class PageContentController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.addSubview(canvas)
-        view.addSubview(titleLabel)
-        view.addSubview(detailLabel)
+        terminalStack.addArrangedSubview(spinner)
+        terminalStack.addArrangedSubview(titleLabel)
+        terminalStack.addArrangedSubview(detailLabel)
+        view.addSubview(terminalStack)
+
+        NSLayoutConstraint.activate([
+            terminalStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            terminalStack.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -16),
+            terminalStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 28),
+            terminalStack.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -28),
+        ])
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         canvas.frame = textRect
-        titleLabel.frame = CGRect(x: 24, y: view.bounds.midY - 36, width: view.bounds.width - 48, height: 32)
-        detailLabel.frame = CGRect(x: 24, y: view.bounds.midY + 4, width: view.bounds.width - 48, height: 24)
     }
 
     func apply(textRect: CGRect, theme: ReadingTheme, fontName: String) {
@@ -847,10 +925,24 @@ final class PageContentController: UIViewController {
         view.backgroundColor = theme.background.platform
         titleLabel.textColor = theme.text.platform
         detailLabel.textColor = theme.secondary.platform
-        titleLabel.font = PlatformFont.make(name: fontName, size: 22, bold: true)
-        detailLabel.font = PlatformFont.make(name: fontName, size: 15)
+        spinner.color = theme.secondary.platform
+        titleLabel.font = PlatformFont.make(name: fontName, size: 20, bold: true)
+        detailLabel.font = PlatformFont.make(name: fontName, size: 14)
         view.setNeedsLayout()
         canvas.setNeedsDisplay()
+    }
+
+    func refreshTerminal(title: String, detail: String, isLoading: Bool) {
+        guard terminal else { return }
+        terminalLoading = isLoading
+        titleLabel.text = title
+        detailLabel.text = detail
+        detailLabel.isHidden = detail.isEmpty
+        if isLoading {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
     }
 
     func setHighlight(_ range: NSRange?, color: UIColor) {

@@ -39,6 +39,14 @@ final class ReaderEngine {
     @ObservationIgnored private var nextChapterFailed = false
     @ObservationIgnored private var failedAt: ReaderPosition?
     @ObservationIgnored private var askedForCatalogRefresh = false
+    /// 章节交界下载失败的具体原因（如超时、403、断网）。
+    private(set) var lastChapterError: String?
+    /// 在线目录标题表（用于在边界加载页直接展示下一章/上一章标题）。
+    @ObservationIgnored var remoteChapterTitles: [String] = []
+    /// 后台静默插入相邻章节时递增，用于通知翻页控制器刷新预取的邻页占位视图。
+    private(set) var neighborCacheRevision = 0
+    /// 从「正在加载」边界页就绪进入正文时置 true，提示翻页控制器播一次轻量淡入。
+    @ObservationIgnored var dissolveNextTurn = false
     /// 正在向书源拉最新目录（读到末尾时）。
     var catalogRefreshing = false
     /// 拉目录失败（网络/书源问题），末尾页展示重试/换源。
@@ -186,10 +194,27 @@ final class ReaderEngine {
     }
 
     func terminalDetail(for position: ReaderPosition) -> String {
-        if position.boundaryRemote != nil {
-            return nextChapterFailed ? "" : "请稍等"
+        if let remote = position.boundaryRemote {
+            if nextChapterFailed {
+                if let lastChapterError, !lastChapterError.isEmpty {
+                    return lastChapterError
+                }
+                return "请检查网络后重试或换源"
+            }
+            if remoteChapterTitles.indices.contains(remote) {
+                let title = remoteChapterTitles[remote].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty { return title }
+            }
+            return "请稍等…"
         }
         return endDetail
+    }
+
+    func terminalIsLoading(for position: ReaderPosition) -> Bool {
+        if position.boundaryRemote != nil {
+            return !nextChapterFailed
+        }
+        return catalogRefreshing || hasUnloadedChapters
     }
 
     var isChapterLoadFailed: Bool {
@@ -760,8 +785,10 @@ final class ReaderEngine {
         for index in chapters.indices {
             chapters[index].index = index
         }
-        // 智能保留既有章节排版缓存，避免章末后台静默预取清空当前页排版导致掉帧闪烁
-        invalidateWarmTasks()
+        // 仅在前插导致当前章下标移动时才作废在途后台排版，避免尾部预取误杀当前章预热。
+        if insertAt <= oldPosition.chapterIndex {
+            invalidateWarmTasks()
+        }
         if insertAt < oldCount {
             var updatedCache: [CacheKey: ChapterLayout] = [:]
             for (key, layout) in cache {
@@ -777,6 +804,7 @@ final class ReaderEngine {
         }
         askedForNext = false
         nextChapterFailed = false
+        lastChapterError = nil
         failedAt = nil
         catalogRefreshing = false
         catalogRefreshFailed = false
@@ -784,6 +812,7 @@ final class ReaderEngine {
         if waiting {
             layoutRevision += 1
             animateNextTurn = false
+            dissolveNextTurn = true
             let forward = originRemote.map { target > $0 } ?? true
             if forward {
                 position = ReaderPosition(chapterIndex: insertAt, pageIndex: 0)
@@ -796,10 +825,12 @@ final class ReaderEngine {
             position = ReaderPosition(chapterIndex: chapters.count, pageIndex: 0)
         } else if insertAt <= oldPosition.chapterIndex {
             position = ReaderPosition(chapterIndex: oldPosition.chapterIndex + 1, pageIndex: oldPosition.pageIndex)
+            neighborCacheRevision += 1
         } else {
             // 后台静默插入了后续章节（预取成功）：
-            // 递增 layoutRevision 通知 ReaderPagesController 刷新 UIPageViewController 缓存的下一页视图控制器，
+            // 递增 neighborCacheRevision 与 layoutRevision 通知 ReaderPagesController 刷新 UIPageViewController 缓存的邻页视图控制器，
             // 避免用户翻页时依然展示旧的“正在加载下一章”占位页。
+            neighborCacheRevision += 1
             layoutRevision += 1
         }
         commit()
@@ -859,9 +890,12 @@ final class ReaderEngine {
         return true
     }
 
-    func noteNextChapterFailed() {
+    func noteNextChapterFailed(reason: String? = nil) {
         askedForNext = false
         nextChapterFailed = true
+        if let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastChapterError = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         failedAt = position
         if isEnd || position.boundaryRemote != nil {
             layoutRevision += 1
@@ -1115,6 +1149,7 @@ final class ReaderEngine {
         }
         if nextChapterFailed, failedAt != position {
             nextChapterFailed = false
+            lastChapterError = nil
             failedAt = nil
         }
         onProgress?(index, anchorOffset, title)
@@ -1157,6 +1192,7 @@ final class ReaderEngine {
 
     private func retryBoundary() {
         nextChapterFailed = false
+        lastChapterError = nil
         askedForNext = false
         failedAt = nil
         layoutRevision += 1
