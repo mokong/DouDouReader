@@ -89,6 +89,117 @@ nonisolated enum BookSearchHistory {
     }
 }
 
+/// 书源搜索性能与稳定度统计：线程安全内存缓存 + UserDefaults 持久化。
+nonisolated enum SourcePerformanceStore {
+    struct Metrics: Codable, Equatable, Sendable {
+        var avgLatencyMs: Int
+        var successCount: Int
+        var consecutiveFailures: Int
+    }
+
+    static let storageKey = "doudou.sourcePerformance.v1"
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cache: [String: Metrics]?
+
+    static func recordSuccess(sourceID: String, latencyMs: Int) {
+        let clamped = max(0, latencyMs)
+        lock.withLock {
+            var map = loadUnlocked()
+            if var existing = map[sourceID] {
+                let total = existing.successCount
+                existing.avgLatencyMs = total == 0
+                    ? clamped
+                    : (existing.avgLatencyMs * 7 + clamped * 3) / 10
+                existing.successCount = total + 1
+                existing.consecutiveFailures = 0
+                map[sourceID] = existing
+            } else {
+                map[sourceID] = Metrics(avgLatencyMs: clamped, successCount: 1, consecutiveFailures: 0)
+            }
+            saveUnlocked(map)
+        }
+    }
+
+    static func recordFailure(sourceID: String) {
+        lock.withLock {
+            var map = loadUnlocked()
+            if var existing = map[sourceID] {
+                existing.consecutiveFailures += 1
+                map[sourceID] = existing
+            } else {
+                map[sourceID] = Metrics(avgLatencyMs: 0, successCount: 0, consecutiveFailures: 1)
+            }
+            saveUnlocked(map)
+        }
+    }
+
+    static func metrics(for sourceID: String) -> Metrics? {
+        lock.withLock {
+            loadUnlocked()[sourceID]
+        }
+    }
+
+    static func reset() {
+        lock.withLock {
+            cache = [:]
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        }
+    }
+
+    static func prioritize(_ sources: [SwitchableSource]) -> [SwitchableSource] {
+        let snapshot = lock.withLock { loadUnlocked() }
+        return sources.enumerated().sorted { lhs, rhs in
+            let lMetrics = snapshot[lhs.element.id]
+            let rMetrics = snapshot[rhs.element.id]
+            let lDeprioritized = (lMetrics?.consecutiveFailures ?? 0) >= 3
+            let rDeprioritized = (rMetrics?.consecutiveFailures ?? 0) >= 3
+            if lDeprioritized != rDeprioritized {
+                return !lDeprioritized
+            }
+            let lScore = priorityScore(weight: lhs.element.source.weight, metrics: lMetrics)
+            let rScore = priorityScore(weight: rhs.element.source.weight, metrics: rMetrics)
+            if lScore != rScore {
+                return lScore > rScore
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private static func priorityScore(weight: Int, metrics: Metrics?) -> Int {
+        guard let metrics, metrics.successCount > 0 else { return weight }
+        let bonus: Int
+        if metrics.avgLatencyMs < 600 {
+            bonus = 200
+        } else if metrics.avgLatencyMs < 1500 {
+            bonus = 100
+        } else if metrics.avgLatencyMs > 5000 {
+            bonus = -150
+        } else {
+            bonus = 0
+        }
+        return weight + bonus
+    }
+
+    private static func loadUnlocked() -> [String: Metrics] {
+        if let cache { return cache }
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([String: Metrics].self, from: data) else {
+            let empty: [String: Metrics] = [:]
+            cache = empty
+            return empty
+        }
+        cache = decoded
+        return decoded
+    }
+
+    private static func saveUnlocked(_ map: [String: Metrics]) {
+        cache = map
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+}
+
 /// 同时搜索多条书源。单个书源失败或超时不影响其他书源。
 nonisolated enum BookSearch {
     static func shelfHit(title: String, author: String, query: String) -> Bool {
@@ -276,19 +387,26 @@ nonisolated enum BookSearch {
         search: @escaping @Sendable (SwitchableSource, String) async throws -> [CatalogBook]
     ) async -> SourceSearchBatch? {
         if Task.isCancelled { return nil }
+        let clock = ContinuousClock()
+        let start = clock.now
         do {
             let books = try await withTimeout(timeout) {
                 try await search(source, query)
             }
             if Task.isCancelled { return nil }
+            let elapsed = start.duration(to: clock.now)
+            let ms = max(0, Int(elapsed.components.seconds) * 1000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+            SourcePerformanceStore.recordSuccess(sourceID: source.id, latencyMs: ms)
             return SourceSearchBatch(sourceID: source.id, sourceName: source.name, phase: .books(books))
         } catch is CancellationError {
             return nil
         } catch is SearchTimeout {
             if Task.isCancelled { return nil }
+            SourcePerformanceStore.recordFailure(sourceID: source.id)
             return SourceSearchBatch(sourceID: source.id, sourceName: source.name, phase: .failed("超时"))
         } catch {
             if Task.isCancelled { return nil }
+            SourcePerformanceStore.recordFailure(sourceID: source.id)
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return SourceSearchBatch(

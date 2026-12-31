@@ -412,6 +412,17 @@ struct SettingsPanel: View {
                 text: "\(Int(settings.autoInterval.rounded())) 秒"
             )
 
+            Stepper(value: $settings.prefetchChapterCount, in: 1...8) {
+                HStack {
+                    Text("后台预加载章节数")
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(settings.prefetchChapterCount) 章")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             HStack {
                 Text("左边缘返回手势")
                     .font(.caption)

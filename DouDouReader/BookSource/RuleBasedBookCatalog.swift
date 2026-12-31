@@ -27,16 +27,20 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
     // MARK: - 搜索
 
     func search(query: String) async throws -> [CatalogBook] {
+        try await search(query: query, page: 1)
+    }
+
+    func search(query: String, page: Int) async throws -> [CatalogBook] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
 
-        let (request, detectedCharset) = try buildSearchRequest(needle: needle, page: 1)
+        let (request, detectedCharset) = try buildSearchRequest(needle: needle, page: max(1, page))
 
         let (data, response) = try await loadData(request: request)
         let htmlOrJSON = decode(data, response: response, preferredCharset: detectedCharset)
 
         // 优先尝试作为 JSON 响应解析
-        if let jsonBooks = tryParseJSONSearchResults(htmlOrJSON) {
+        if let jsonBooks = tryParseJSONSearchResults(htmlOrJSON, selectors: searchFieldSelectors()) {
             return jsonBooks
         }
 
@@ -73,10 +77,11 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         let prefersGBK = source.rawJSON.lowercased().contains("gbk")
             || source.searchRule.urlTemplate.lowercased().contains("gbk")
         let text = decode(data, response: response, preferredCharset: prefersGBK ? "gbk" : nil)
-        if let jsonBooks = tryParseJSONSearchResults(text) {
+        let selectors = exploreFieldSelectors(channel: channel)
+        if let jsonBooks = tryParseJSONSearchResults(text, selectors: selectors) {
             return jsonBooks
         }
-        return parseHTMLBooks(text, baseURL: url, selectors: exploreFieldSelectors(channel: channel))
+        return parseHTMLBooks(text, baseURL: url, selectors: selectors)
     }
 
     // MARK: - 获取正文
@@ -1059,7 +1064,7 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         throw SourceError.emptyBook
     }
 
-    /// 目录请求带页码时，按同一模板继续抓后续页，直到没有新章节。
+    /// 目录请求带页码时，按同一模板每批 4 页并发抓取后续页（最多 80 页），直到某页空或无新章节。
     private func appendPagedTOC(
         _ initial: [(title: String, url: URL)],
         bookURL: URL,
@@ -1074,22 +1079,46 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         var all = initial
         var seen = Set(initial.map { $0.url.absoluteString })
         let listRule = source.tocRule.listSelector.isEmpty ? "//div[@class='chapters']//a" : source.tocRule.listSelector
-        for page in 2...40 {
-            do {
-                let request = try buildResolvedRequest(template, params: tocParams(page: page, bookURL: bookURL, query: query))
-                let pageURL = request.url ?? bookURL
-                let (data, response) = try await loadData(request: request)
-                let text = decode(data, response: response)
-                let parsed = chapters(from: text, pageURL: pageURL, listRule: listRule, query: query)
+        let maxPage = 80
+        let batchSize = 4
+        var startPage = 2
+        outer: while startPage <= maxPage {
+            let endPage = min(maxPage, startPage + batchSize - 1)
+            let pageResults = await withTaskGroup(of: (Int, [(title: String, url: URL)]?).self) { group in
+                for page in startPage...endPage {
+                    group.addTask {
+                        do {
+                            let request = try buildResolvedRequest(template, params: tocParams(page: page, bookURL: bookURL, query: query))
+                            let pageURL = request.url ?? bookURL
+                            let (data, response) = try await loadData(request: request)
+                            let text = decode(data, response: response)
+                            let parsed = chapters(from: text, pageURL: pageURL, listRule: listRule, query: query)
+                            return (page, parsed.entries.map { ($0.title, $0.url) })
+                        } catch {
+                            return (page, nil)
+                        }
+                    }
+                }
+                var collected: [(Int, [(title: String, url: URL)]?)] = []
+                for await item in group {
+                    collected.append(item)
+                }
+                return collected.sorted { $0.0 < $1.0 }
+            }
+            for (_, entriesOpt) in pageResults {
+                guard let entries = entriesOpt, !entries.isEmpty else {
+                    break outer
+                }
                 var added = 0
-                for entry in parsed.entries where seen.insert(entry.url.absoluteString).inserted {
+                for entry in entries where seen.insert(entry.url.absoluteString).inserted {
                     all.append((entry.title, entry.url))
                     added += 1
                 }
-                if added == 0 { break }
-            } catch {
-                break
+                if added == 0 {
+                    break outer
+                }
             }
+            startPage = endPage + 1
         }
         _ = firstText
         _ = firstRoot
@@ -1877,15 +1906,16 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         return false
     }
 
-    private func tryParseJSONSearchResults(_ text: String) -> [CatalogBook]? {
+    private func tryParseJSONSearchResults(_ text: String, selectors: FieldSelectors? = nil) -> [CatalogBook]? {
         guard let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) else {
             return nil
         }
 
+        let sel = selectors ?? searchFieldSelectors()
         var listAny: [Any]?
         // 优先按配置的 listSelector（如 $.data.list）导航到数组。
-        let listSel = source.searchRule.listSelector.trimmingCharacters(in: .whitespacesAndNewlines)
+        let listSel = sel.list.trimmingCharacters(in: .whitespacesAndNewlines)
         if listSel.hasPrefix("$") || listSel.hasPrefix(".") {
             listAny = navigateJSON(json, path: listSel) as? [Any]
         }
@@ -1908,20 +1938,15 @@ nonisolated struct RuleBasedBookCatalog: IncrementalBookCatalog {
         var books: [CatalogBook] = []
         for itemAny in listArray {
             guard let item = itemAny as? [String: Any] else { continue }
-            let id = (item["id"] as? CustomStringConvertible)?.description
-                ?? (item["bookId"] as? CustomStringConvertible)?.description
-                ?? (item["url"] as? String) ?? UUID().uuidString
-            let title = (item["title"] as? String) ?? (item["name"] as? String) ?? (item["bookName"] as? String) ?? "未命名"
-            let author = (item["author"] as? String) ?? ""
-            let summary = (item["summary"] as? String) ?? (item["desc"] as? String) ?? (item["intro"] as? String) ?? ""
-            let rawCover = (item["cover"] as? String) ?? (item["coverUrl"] as? String) ?? (item["coverURL"] as? String) ?? (item["img"] as? String) ?? (item["coverImage"] as? String) ?? ""
+            let id = jsonString(in: item, selector: sel.detail, fallbackKeys: ["id", "bookId", "book_id", "articleid", "url"]) ?? UUID().uuidString
+            let title = jsonString(in: item, selector: sel.name, fallbackKeys: ["title", "name", "bookName", "book_name"]) ?? "未命名"
+            let author = jsonString(in: item, selector: sel.author, fallbackKeys: ["author", "writer", "authorName"]) ?? ""
+            let summary = jsonString(in: item, selector: sel.summary, fallbackKeys: ["summary", "desc", "intro", "description"]) ?? ""
+            let rawCover = jsonString(in: item, selector: sel.cover, fallbackKeys: ["cover", "coverUrl", "coverURL", "img", "coverImage", "image"]) ?? ""
             let cover = Self.isPlaceholderCover(rawCover) ? "" : (resolveURL(rawCover, relativeTo: source.sourceURL)?.absoluteString ?? rawCover)
-            let category = (item["category"] as? String) ?? (item["cat"] as? String) ?? (item["kind"] as? String) ?? ""
-            let status = (item["status"] as? String) ?? ""
-            let latest = (item["lastChapter"] as? String)
-                ?? (item["latestChapter"] as? String)
-                ?? (item["newChapter"] as? String)
-                ?? ""
+            let category = jsonString(in: item, selector: sel.category, fallbackKeys: ["category", "cat", "kind", "sort"]) ?? ""
+            let status = jsonString(in: item, selector: sel.status, fallbackKeys: ["status", "state", "fullflag"]) ?? ""
+            let latest = jsonString(in: item, selector: sel.lastChapter, fallbackKeys: ["lastChapter", "latestChapter", "newChapter", "last_chapter"]) ?? ""
 
             let meta = BookMetadataCleaner.clean(category: category, status: status)
             books.append(CatalogBook(

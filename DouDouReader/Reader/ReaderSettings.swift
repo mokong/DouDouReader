@@ -191,6 +191,7 @@ final class ReaderSettingsStore {
     var blockWords: String = "" { didSet { persist() } }
     var volumeKeyPaging: Bool = false { didSet { persist() } }
     var purifyRules: [PurifyRuleItem] = [] { didSet { persist() } }
+    var prefetchChapterCount: Int = 4 { didSet { persist() } }
 
     private(set) var revision = 0
     private var ready = false
@@ -272,6 +273,7 @@ final class ReaderSettingsStore {
             blockWords = stored.blockWords
             volumeKeyPaging = stored.volumeKeyPaging
             purifyRules = stored.purifyRules
+            prefetchChapterCount = stored.prefetchChapterCount
         }
         clamp()
         ready = loadSaved
@@ -391,6 +393,7 @@ final class ReaderSettingsStore {
         brightness = min(1, max(0.15, brightness))
         autoInterval = min(30, max(3, autoInterval))
         speechRate = min(0.8, max(0.32, speechRate))
+        prefetchChapterCount = min(8, max(1, prefetchChapterCount))
     }
 
     /// 滑块拖动时每 tick 都会改值，但只有停下来那一次值得写盘。
@@ -456,6 +459,7 @@ final class ReaderSettingsStore {
         var blockWords: String
         var volumeKeyPaging: Bool
         var purifyRules: [PurifyRuleItem]
+        var prefetchChapterCount: Int
 
         init(store: ReaderSettingsStore) {
             fontSize = store.fontSize
@@ -490,6 +494,7 @@ final class ReaderSettingsStore {
             blockWords = store.blockWords
             volumeKeyPaging = store.volumeKeyPaging
             purifyRules = store.purifyRules
+            prefetchChapterCount = store.prefetchChapterCount
         }
 
         init(from decoder: Decoder) throws {
@@ -526,6 +531,7 @@ final class ReaderSettingsStore {
             blockWords = try c.decodeIfPresent(String.self, forKey: .blockWords) ?? ""
             volumeKeyPaging = try c.decodeIfPresent(Bool.self, forKey: .volumeKeyPaging) ?? false
             purifyRules = try c.decodeIfPresent([PurifyRuleItem].self, forKey: .purifyRules) ?? []
+            prefetchChapterCount = try c.decodeIfPresent(Int.self, forKey: .prefetchChapterCount) ?? 4
         }
     }
 }

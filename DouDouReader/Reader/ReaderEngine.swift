@@ -262,6 +262,17 @@ final class ReaderEngine {
     }
 
     var percentLabel: String {
+        if remoteChapterCount > 0 {
+            if isEnd { return "100%" }
+            if let current = currentChapter, current.remoteIndex >= 0 {
+                let pages = max(1, layout(for: position.chapterIndex)?.estimatedPageCount ?? 1)
+                let inChapter = Double(min(position.pageIndex + 1, pages)) / Double(pages)
+                let ratio = (Double(current.remoteIndex) + inChapter) / Double(remoteChapterCount)
+                let percent = min(100, max(0, Int((ratio * 100).rounded())))
+                return "\(percent)%"
+            }
+            return "0%"
+        }
         let total = totalUTF16
         guard total > 0 else { return "0%" }
         let percent = min(100, max(0, Int((Double(currentUTF16()) / Double(total) * 100).rounded())))
@@ -796,6 +807,58 @@ final class ReaderEngine {
         return true
     }
 
+    /// 强制刷新已有远端章节的正文：就地替换 sourceText 区间并同步后续章节偏移，清除缓存并递增 layoutRevision。
+    func replaceRemoteChapter(remoteIndex target: Int, title: String, body: String) -> Bool {
+        let cleaned = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        guard let chapterIndex = chapters.firstIndex(where: { $0.remoteIndex == target }) else {
+            return insertRemoteChapter(remoteIndex: target, title: title, body: cleaned)
+        }
+        let piece = StoredChapters.block(title: title, body: cleaned)
+        let pieceLength = (piece as NSString).length
+        let pieceUTF8 = piece.utf8.count
+        let oldStart = chapters[chapterIndex].lineStart
+        let oldEnd = chapterIndex + 1 < chapters.count ? chapters[chapterIndex + 1].lineStart : sourceText.length
+        let oldRange = NSRange(location: oldStart, length: max(0, oldEnd - oldStart))
+        let oldUTF8 = sourceText.substring(with: oldRange).utf8.count
+        guard sourceUTF8Count - oldUTF8 + pieceUTF8 <= BookStorage.byteLimit else { return false }
+
+        sourceText.replaceCharacters(in: oldRange, with: piece)
+        sourceUTF8Count = max(0, sourceUTF8Count - oldUTF8 + pieceUTF8)
+
+        let delta = pieceLength - oldRange.length
+        let titleLength = (title as NSString).length
+        let newEnd = oldStart + pieceLength
+        chapters[chapterIndex].title = title
+        chapters[chapterIndex].lineStart = oldStart
+        chapters[chapterIndex].bodyStart = min(oldStart + titleLength + 1, newEnd)
+        chapters[chapterIndex].bodyEnd = newEnd
+
+        if delta != 0, chapterIndex + 1 < chapters.count {
+            for index in (chapterIndex + 1)..<chapters.count {
+                chapters[index].lineStart += delta
+                chapters[index].bodyStart += delta
+                chapters[index].bodyEnd += delta
+            }
+        }
+
+        invalidateWarmTasks()
+        for key in Array(cache.keys) where key.chapter == chapterIndex {
+            cache.removeValue(forKey: key)
+        }
+        layoutRevision += 1
+        if position.chapterIndex == chapterIndex {
+            let pages = max(1, layout(for: chapterIndex)?.estimatedPageCount ?? 1)
+            let clampedPage = min(max(0, position.pageIndex), pages - 1)
+            if clampedPage != position.pageIndex {
+                position = ReaderPosition(chapterIndex: chapterIndex, pageIndex: clampedPage)
+            }
+        }
+        commit()
+        schedulePrelayoutAround(current: position.chapterIndex)
+        return true
+    }
+
     func noteNextChapterFailed() {
         askedForNext = false
         nextChapterFailed = true
@@ -1106,7 +1169,7 @@ final class ReaderEngine {
         return remote < origin
     }
 
-    private func remoteIndex(at engineIndex: Int) -> Int? {
+    func remoteIndex(at engineIndex: Int) -> Int? {
         guard chapters.indices.contains(engineIndex) else { return nil }
         return chapters[engineIndex].remoteIndex
     }

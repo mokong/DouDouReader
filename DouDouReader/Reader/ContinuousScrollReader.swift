@@ -8,6 +8,8 @@ struct ContinuousScrollReader: UIViewControllerRepresentable {
     var theme: ReadingTheme
     var safeTop: CGFloat
     var safeBottom: CGFloat
+    var scrollCommandID: UUID? = nil
+    var scrollCommandDelta: Int = 0
     var onSearchSelectedText: ((String) -> Void)? = nil
     var onSwitchSource: (() -> Void)? = nil
 
@@ -30,10 +32,27 @@ struct ContinuousScrollReader: UIViewControllerRepresentable {
         controller.onSearchSelectedText = onSearchSelectedText
         controller.onSwitchSource = onSwitchSource
         controller.sync()
+        controller.applyScrollCommand(id: scrollCommandID, delta: scrollCommandDelta)
     }
 }
 
 final class ContinuousScrollViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
+    private struct LayoutSignature: Equatable {
+        var fontName: String
+        var fontSize: Double
+        var lineSpacing: Double
+        var paragraphSpacing: Double
+        var indentChars: Int
+        var kern: Double
+        var alignment: Int
+        var script: Int
+        var blockWords: String
+        var themeID: String
+        var isDark: Bool
+        var horizontalMargin: Double
+        var quantizedWidth: Int
+    }
+
     var engine: ReaderEngine
     var settings: ReaderSettingsStore
     var theme: ReadingTheme = ReadingThemes.paper
@@ -47,14 +66,16 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
     private var attributedCache: [Int: NSAttributedString] = [:]
 
     private var appliedRevision: Int = -1
-    private var appliedChapterCount: Int = 0
-    private var appliedThemeID: String = ""
-    private var appliedWidth: CGFloat = 0
+    private var appliedRemoteIndices: [Int] = []
+    private var appliedLayoutSignature: LayoutSignature?
     private var lastSyncedChapter: Int = -1
+    private var lastSyncedPage: Int = 0
     private var hasInitialScrolled = false
 
     private var lastAdoptAt: CFTimeInterval = 0
     private var lastRequestedRemote: Int?
+    private var lastRequestedPrevRemote: Int?
+    private var lastScrollCommandID: UUID?
     private var didRequestCatalogRefresh = false
 
     init(engine: ReaderEngine, settings: ReaderSettingsStore) {
@@ -114,6 +135,31 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
         sync()
     }
 
+    func applyScrollCommand(id: UUID?, delta: Int) {
+        guard let id, id != lastScrollCommandID, delta != 0 else { return }
+        lastScrollCommandID = id
+        scrollOneScreen(forward: delta > 0)
+    }
+
+    private func currentLayoutSignature(width: CGFloat) -> LayoutSignature {
+        let snapshot = engine.currentAppliedLayout
+        return LayoutSignature(
+            fontName: snapshot.fontName,
+            fontSize: snapshot.fontSize,
+            lineSpacing: snapshot.lineSpacing,
+            paragraphSpacing: snapshot.paragraphSpacing,
+            indentChars: snapshot.indentChars,
+            kern: snapshot.kern,
+            alignment: snapshot.alignment,
+            script: snapshot.script,
+            blockWords: snapshot.blockWords,
+            themeID: theme.id,
+            isDark: theme.isDark,
+            horizontalMargin: settings.horizontalMargin,
+            quantizedWidth: Int((width * 2).rounded())
+        )
+    }
+
     func sync() {
         guard isViewLoaded else { return }
         view.backgroundColor = theme.background.platform
@@ -122,23 +168,70 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
 
         let width = view.bounds.width
         let revision = engine.layoutRevision
-        let chapterCount = engine.chapters.count
-        let themeKey = "\(theme.id)-\(theme.isDark)"
+        let newIndices = engine.chapters.map { $0.remoteIndex >= 0 ? $0.remoteIndex : $0.index }
+        let chapterCount = newIndices.count
+        let newSignature = currentLayoutSignature(width: width)
+        let layoutUnchanged = (newSignature == appliedLayoutSignature)
 
-        let needsReload = appliedRevision != revision
-            || appliedChapterCount != chapterCount
-            || appliedThemeID != themeKey
-            || abs(appliedWidth - width) > 0.5
-
-        if chapterCount > appliedChapterCount {
+        if chapterCount > appliedRemoteIndices.count {
             didRequestCatalogRefresh = false
         }
+        if newIndices.first != appliedRemoteIndices.first {
+            lastRequestedPrevRemote = nil
+        }
 
-        if needsReload {
+        if newIndices == appliedRemoteIndices && layoutUnchanged && appliedRevision == revision {
+            // No structural or layout changes.
+        } else if layoutUnchanged,
+                  !appliedRemoteIndices.isEmpty,
+                  newIndices.count > appliedRemoteIndices.count,
+                  newIndices.starts(with: appliedRemoteIndices) {
+            // Tail append: insert new rows without reloading existing cells or jumping.
+            let oldCount = appliedRemoteIndices.count
+            let addedIndexPaths = (oldCount..<newIndices.count).map { IndexPath(row: $0, section: 0) }
+            appliedRemoteIndices = newIndices
             appliedRevision = revision
-            appliedChapterCount = chapterCount
-            appliedThemeID = themeKey
-            appliedWidth = width
+            appliedLayoutSignature = newSignature
+            UIView.performWithoutAnimation {
+                tableView.insertRows(at: addedIndexPaths, with: .none)
+            }
+        } else if layoutUnchanged,
+                  !appliedRemoteIndices.isEmpty,
+                  newIndices.count > appliedRemoteIndices.count,
+                  Array(newIndices.suffix(appliedRemoteIndices.count)) == appliedRemoteIndices {
+            // Head prepend: shift cached attributed strings and compensate contentOffset.
+            let prefixCount = newIndices.count - appliedRemoteIndices.count
+            var shifted: [Int: NSAttributedString] = [:]
+            shifted.reserveCapacity(attributedCache.count)
+            for (k, v) in attributedCache {
+                shifted[k + prefixCount] = v
+            }
+            attributedCache = shifted
+
+            let topVisibleRow = tableView.indexPathsForVisibleRows?.sorted(by: { $0.row < $1.row }).first
+            let offsetInRow: CGFloat = topVisibleRow.map { tableView.contentOffset.y - tableView.rectForRow(at: $0).minY } ?? 0
+
+            appliedRemoteIndices = newIndices
+            appliedRevision = revision
+            appliedLayoutSignature = newSignature
+            lastSyncedChapter += prefixCount
+
+            UIView.performWithoutAnimation {
+                tableView.reloadData()
+                tableView.layoutIfNeeded()
+                if let topVisibleRow {
+                    let newRow = topVisibleRow.row + prefixCount
+                    if newRow < newIndices.count {
+                        let newRect = tableView.rectForRow(at: IndexPath(row: newRow, section: 0))
+                        let compensatedY = newRect.minY + offsetInRow
+                        tableView.setContentOffset(CGPoint(x: 0, y: compensatedY), animated: false)
+                    }
+                }
+            }
+        } else {
+            appliedRemoteIndices = newIndices
+            appliedRevision = revision
+            appliedLayoutSignature = newSignature
             attributedCache.removeAll(keepingCapacity: true)
             tableView.reloadData()
         }
@@ -146,16 +239,20 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
         updateFooter()
 
         let targetChapter = min(max(0, engine.position.chapterIndex), max(0, chapterCount - 1))
+        let targetPage = engine.position.pageIndex
         if chapterCount > 0 {
             if !hasInitialScrolled {
                 hasInitialScrolled = true
                 lastSyncedChapter = targetChapter
+                lastSyncedPage = targetPage
                 DispatchQueue.main.async { [weak self] in
-                    self?.scrollToChapter(targetChapter, animated: false)
+                    guard let self else { return }
+                    self.scrollToChapter(targetChapter, pageIndex: targetPage, animated: false)
                 }
             } else if targetChapter != lastSyncedChapter {
                 lastSyncedChapter = targetChapter
-                scrollToChapter(targetChapter, animated: true)
+                lastSyncedPage = targetPage
+                scrollToChapter(targetChapter, pageIndex: targetPage, animated: true)
             }
         }
     }
@@ -184,10 +281,21 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
         engine.setPageSize(placement.pageSize)
     }
 
-    private func scrollToChapter(_ chapterIndex: Int, animated: Bool) {
+    private func scrollToChapter(_ chapterIndex: Int, pageIndex: Int, animated: Bool) {
         guard chapterIndex >= 0, chapterIndex < engine.chapters.count else { return }
         let indexPath = IndexPath(row: chapterIndex, section: 0)
-        tableView.scrollToRow(at: indexPath, at: .top, animated: animated)
+        tableView.scrollToRow(at: indexPath, at: .top, animated: animated && pageIndex <= 0)
+        if pageIndex > 0 {
+            tableView.layoutIfNeeded()
+            let rowRect = tableView.rectForRow(at: indexPath)
+            let pageCount = max(1, engine.layout(for: chapterIndex)?.estimatedPageCount ?? 1)
+            let fraction = min(max(Double(pageIndex) / Double(pageCount), 0), 0.99)
+            let insets = tableView.adjustedContentInset
+            let minY = -insets.top
+            let maxY = max(minY, tableView.contentSize.height - tableView.bounds.height + insets.bottom)
+            let targetY = min(maxY, max(minY, rowRect.minY - insets.top + rowRect.height * CGFloat(fraction)))
+            tableView.setContentOffset(CGPoint(x: 0, y: targetY), animated: animated)
+        }
     }
 
     private func updateFooter() {
@@ -288,6 +396,7 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         updateVisibleTopChapter(throttled: true)
         triggerNextChapterLoadIfNeeded()
+        triggerPrevChapterLoadIfNeeded()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -310,11 +419,30 @@ final class ContinuousScrollViewController: UIViewController, UITableViewDataSou
         let sorted = visible.sorted { $0.row < $1.row }
         let chosen = sorted.first { tableView.rectForRow(at: $0).maxY > topLimit } ?? sorted[0]
         let chapterIndex = chosen.row
+        let rowRect = tableView.rectForRow(at: chosen)
+        let fraction = min(max((topLimit - rowRect.minY) / max(rowRect.height, 1), 0), 0.99)
+        let pageCount = max(1, engine.layout(for: chapterIndex)?.estimatedPageCount ?? 1)
+        let estimatedPage = Int(fraction * Double(pageCount))
+        let newPosition = ReaderPosition(chapterIndex: chapterIndex, pageIndex: estimatedPage)
 
         lastAdoptAt = now
-        if chapterIndex != engine.position.chapterIndex {
+        if newPosition != engine.position {
             lastSyncedChapter = chapterIndex
-            engine.adopt(position: ReaderPosition(chapterIndex: chapterIndex, pageIndex: 0))
+            lastSyncedPage = estimatedPage
+            engine.adopt(position: newPosition)
+        }
+    }
+
+    private func triggerPrevChapterLoadIfNeeded() {
+        guard !engine.chapters.isEmpty else { return }
+        guard tableView.contentOffset.y < 140 else { return }
+        guard engine.remoteChapterCount > 0,
+              let firstRemote = engine.chapters.first?.remoteIndex,
+              firstRemote > 0 else { return }
+        let prevRemote = firstRemote - 1
+        if lastRequestedPrevRemote != prevRemote {
+            lastRequestedPrevRemote = prevRemote
+            engine.onNeedRemoteChapter?(prevRemote)
         }
     }
 

@@ -20,6 +20,9 @@ struct BookSearchView: View {
     @State private var status = ""
     @State private var errorText: String?
     @State private var pendingDetail: BookDetailDraft?
+    @State private var sourcePages: [String: Int] = [:]
+    @State private var loadingMoreSourceID: String?
+    @State private var exhaustedSourceIDs: Set<String> = []
     @FocusState private var focused: Bool
 
     private var needle: String {
@@ -80,11 +83,12 @@ struct BookSearchView: View {
             BookDetailSheet(
                 draft: draft,
                 catalog: searchCatalog(for: draft.sourceID),
-                onRead: { toc, chapterIndex in
-                    await openFromDetail(draft, toc: toc, openingIndex: chapterIndex)
+                catalogProvider: { searchCatalog(for: $0) },
+                onRead: { toc, chapterIndex, sourceID, bookID in
+                    await openFromDetail(draft, toc: toc, openingIndex: chapterIndex, sourceID: sourceID, bookID: bookID)
                 },
-                onAddToShelf: { toc in
-                    Task { await addToShelf(draft, toc: toc) }
+                onAddToShelf: { toc, sourceID, bookID in
+                    Task { await addToShelf(draft, toc: toc, sourceID: sourceID, bookID: bookID) }
                 }
             )
         }
@@ -340,6 +344,30 @@ struct BookSearchView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 14)
                     }
+                    if case .source(let sourceID) = selectedTab,
+                       !searching,
+                       !exhaustedSourceIDs.contains(sourceID),
+                       searchCatalog(for: sourceID) is RuleBasedBookCatalog {
+                        Button {
+                            Task { await loadMoreResults(for: sourceID) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if loadingMoreSourceID == sourceID {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("正在加载下一页...")
+                                } else {
+                                    Text("加载下一页搜索结果")
+                                }
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ShelfInk.accent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(loadingMoreSourceID != nil)
+                    }
                 }
                 .padding(.top, 6)
             }
@@ -392,7 +420,10 @@ struct BookSearchView: View {
                     shelfBookID: nil,
                     sourceID: batch.sourceID,
                     remoteBookID: book.id,
-                    coverURL: book.coverURL
+                    coverURL: book.coverURL,
+                    category: book.category,
+                    status: book.status,
+                    latestChapter: LatestChapterLabel.fromSearch(latestChapter: book.latestChapter, summary: book.summary)
                 )
             }
         }
@@ -416,7 +447,7 @@ struct BookSearchView: View {
     }
 
     private var onlineRows: [SearchRow] {
-        // 按书名+作者合并多源命中。batches 已按 source weight 降序，首个出现即权重最高的源。
+        // 按书名+作者合并多源命中，同时保留全部命中源以便详情页原地切源。
         var rowsByKey = [String: SearchRow]()
         var keyOrder: [String] = []
         var hitCount = [String: Int]()
@@ -424,12 +455,31 @@ struct BookSearchView: View {
             for book in batch.books {
                 let key = (book.title + "|" + book.author).lowercased()
                 hitCount[key, default: 0] += 1
-                if let existing = rowsByKey[key] {
-                    if existing.coverURL.isEmpty && !book.coverURL.isEmpty {
-                        var updated = existing
-                        updated.coverURL = book.coverURL
-                        rowsByKey[key] = updated
+                let latest = LatestChapterLabel.fromSearch(latestChapter: book.latestChapter, summary: book.summary)
+                let candidate = BookCandidateSource(
+                    sourceID: batch.sourceID,
+                    sourceName: batch.sourceName,
+                    bookID: book.id,
+                    latestChapter: latest,
+                    coverURL: book.coverURL
+                )
+                if var existing = rowsByKey[key] {
+                    if !existing.candidates.contains(where: { $0.sourceID == candidate.sourceID && $0.bookID == candidate.bookID }) {
+                        existing.candidates.append(candidate)
                     }
+                    if existing.coverURL.isEmpty && !book.coverURL.isEmpty {
+                        existing.coverURL = book.coverURL
+                    }
+                    if existing.latestChapter.isEmpty && !latest.isEmpty {
+                        existing.latestChapter = latest
+                    }
+                    if existing.category.isEmpty && !book.category.isEmpty {
+                        existing.category = book.category
+                    }
+                    if existing.status.isEmpty && !book.status.isEmpty {
+                        existing.status = book.status
+                    }
+                    rowsByKey[key] = existing
                     continue
                 }
                 let row = SearchRow(
@@ -442,7 +492,11 @@ struct BookSearchView: View {
                     shelfBookID: nil,
                     sourceID: batch.sourceID,
                     remoteBookID: book.id,
-                    coverURL: book.coverURL
+                    coverURL: book.coverURL,
+                    category: book.category,
+                    status: book.status,
+                    latestChapter: latest,
+                    candidates: [candidate]
                 )
                 rowsByKey[key] = row
                 keyOrder.append(key)
@@ -481,12 +535,13 @@ struct BookSearchView: View {
                     title: row.title,
                     author: row.author,
                     summary: row.summary,
-                    category: "",
-                    status: "",
+                    category: row.category,
+                    status: row.status,
                     coverURL: row.coverURL,
                     bookID: row.remoteBookID,
                     sourceID: row.sourceID ?? "",
-                    latestChapter: ""
+                    latestChapter: row.latestChapter,
+                    alternateSources: row.candidates
                 )
             }
         } label: {
@@ -515,6 +570,12 @@ struct BookSearchView: View {
                             .font(.caption)
                             .foregroundStyle(ShelfInk.secondary)
                             .lineLimit(2)
+                    }
+                    if !row.latestChapter.isEmpty {
+                        Text("最新：\(row.latestChapter)")
+                            .font(.caption2)
+                            .foregroundStyle(ShelfInk.secondary)
+                            .lineLimit(1)
                     }
                     if let sourceName = row.sourceName {
                         Text(owned(row) ? "\(sourceName) · 已在书架" : sourceName)
@@ -576,9 +637,12 @@ struct BookSearchView: View {
         query = needle
         history = BookSearchHistory.remember(needle)
         focused = false
-        let sources = BookSourceLibrary.switchable(records: sourceRecords)
+        let sources = SourcePerformanceStore.prioritize(BookSourceLibrary.switchable(records: sourceRecords))
         didSearch = true
         selectedTab = .all
+        sourcePages = [:]
+        loadingMoreSourceID = nil
+        exhaustedSourceIDs = []
         searchGeneration += 1
         let generation = searchGeneration
         searchTask?.cancel()
@@ -612,6 +676,41 @@ struct BookSearchView: View {
         batches = []
         selectedTab = .all
         status = ""
+        sourcePages = [:]
+        loadingMoreSourceID = nil
+        exhaustedSourceIDs = []
+    }
+
+    private func loadMoreResults(for sourceID: String) async {
+        guard loadingMoreSourceID == nil,
+              !needle.isEmpty,
+              let ruleCatalog = searchCatalog(for: sourceID) as? RuleBasedBookCatalog else { return }
+        let generation = searchGeneration
+        let nextPage = (sourcePages[sourceID] ?? 1) + 1
+        loadingMoreSourceID = sourceID
+        defer {
+            if loadingMoreSourceID == sourceID {
+                loadingMoreSourceID = nil
+            }
+        }
+        do {
+            let more = try await ruleCatalog.search(query: needle, page: nextPage)
+            guard generation == searchGeneration, !Task.isCancelled,
+                  let index = batches.firstIndex(where: { $0.sourceID == sourceID }),
+                  case .books(var existing) = batches[index].phase else { return }
+            let seenIDs = Set(existing.map(\.id))
+            let added = more.filter { !seenIDs.contains($0.id) }
+            if added.isEmpty {
+                exhaustedSourceIDs.insert(sourceID)
+            } else {
+                existing.append(contentsOf: added)
+                batches[index].phase = .books(existing)
+                sourcePages[sourceID] = nextPage
+            }
+        } catch {
+            guard generation == searchGeneration else { return }
+            errorText = error.localizedDescription
+        }
     }
 
     private func replace(_ batch: SourceSearchBatch) {
@@ -648,19 +747,27 @@ struct BookSearchView: View {
         return BookSourceLibrary.catalog(for: source) as? any IncrementalBookCatalog
     }
 
-    private func openFromDetail(_ draft: BookDetailDraft, toc: OnlineTOC?, openingIndex: Int) async -> String? {
-        await open(
+    private func openFromDetail(
+        _ draft: BookDetailDraft,
+        toc: OnlineTOC?,
+        openingIndex: Int,
+        sourceID: String,
+        bookID: String
+    ) async -> String? {
+        let candidateCover = draft.alternateSources.first { $0.sourceID == sourceID && $0.bookID == bookID }?.coverURL ?? ""
+        let resolvedCover = candidateCover.isEmpty ? draft.coverURL : candidateCover
+        return await open(
             SearchRow(
-                id: draft.bookID,
+                id: bookID,
                 title: draft.title,
                 author: draft.author,
                 detail: "",
                 summary: draft.summary,
                 sourceName: nil,
                 shelfBookID: nil,
-                sourceID: draft.sourceID,
-                remoteBookID: draft.bookID,
-                coverURL: draft.coverURL
+                sourceID: sourceID,
+                remoteBookID: bookID,
+                coverURL: resolvedCover
             ),
             toc: toc,
             openingIndex: openingIndex,
@@ -669,24 +776,26 @@ struct BookSearchView: View {
         )
     }
 
-    private func addToShelf(_ draft: BookDetailDraft, toc: OnlineTOC?) async {
-        let remoteID = draft.bookID.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func addToShelf(_ draft: BookDetailDraft, toc: OnlineTOC?, sourceID: String, bookID: String) async {
+        let remoteID = bookID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !remoteID.isEmpty else { return }
         if BookLibrary.existingRemote(bookID: remoteID, context: modelContext) != nil
             || BookLibrary.existingOnline(title: draft.title, author: draft.author, context: modelContext) != nil {
             return
         }
-        guard let catalog = searchCatalog(for: draft.sourceID) else {
+        guard let catalog = searchCatalog(for: sourceID) else {
             errorText = "这个书源不能按章阅读"
             return
         }
+        let candidateCover = draft.alternateSources.first { $0.sourceID == sourceID && $0.bookID == bookID }?.coverURL ?? ""
+        let resolvedCover = candidateCover.isEmpty ? draft.coverURL : candidateCover
         do {
             _ = try await importBook(
                 title: draft.title,
                 author: draft.author,
                 remoteID: remoteID,
-                sourceID: draft.sourceID,
-                coverURL: draft.coverURL,
+                sourceID: sourceID,
+                coverURL: resolvedCover,
                 catalog: catalog,
                 toc: toc,
                 openingIndex: 0
@@ -828,6 +937,10 @@ private struct SearchRow: Identifiable {
     var sourceID: String?
     var remoteBookID: String
     var coverURL: String = ""
+    var category: String = ""
+    var status: String = ""
+    var latestChapter: String = ""
+    var candidates: [BookCandidateSource] = []
 }
 
 private struct SearchCover: View {

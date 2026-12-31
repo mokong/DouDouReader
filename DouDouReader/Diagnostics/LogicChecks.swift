@@ -4354,5 +4354,120 @@ enum LogicChecks {
         } catch {
             errors.append("StoredChapters 窗口懒加载测试抛错: \(error)")
         }
+
+        // 9. 在线书窗口懒加载全书百分比
+        let sparseEngine = ReaderEngine(
+            stored: [StoredChapter(index: 49, title: "第50章", body: "窗口内单章正文")],
+            remoteCount: 100,
+            fallbackTitle: "测试书",
+            startOffset: 0,
+            settings: ReaderSettingsStore(loadSaved: false)
+        )
+        sparseEngine.setPageSize(CGSize(width: 320, height: 500))
+        let pctText = sparseEngine.percentLabel.replacingOccurrences(of: "%", with: "")
+        let pctVal = Int(pctText) ?? -1
+        if !(49...51).contains(pctVal) {
+            errors.append("在线书窗口懒加载百分比异常: \(sparseEngine.percentLabel)")
+        }
+
+        // 10. ReaderEngine.replaceRemoteChapter 替换正文并保持后续偏移
+        let replaceEngine = ReaderEngine(
+            stored: [
+                StoredChapter(index: 0, title: "第一章", body: "旧正文一"),
+                StoredChapter(index: 1, title: "第二章", body: "旧正文二")
+            ],
+            remoteCount: 2,
+            fallbackTitle: "替换测试",
+            startOffset: 0,
+            settings: ReaderSettingsStore(loadSaved: false)
+        )
+        replaceEngine.setPageSize(CGSize(width: 320, height: 500))
+        let replacedOK = replaceEngine.replaceRemoteChapter(remoteIndex: 0, title: "第一章", body: "全新长正文内容甲乙丙丁")
+        if !replacedOK || !replaceEngine.chapterBody(at: 0).contains("全新长正文内容甲乙丙丁") || replaceEngine.chapterBody(at: 1) != "旧正文二\n" && !replaceEngine.chapterBody(at: 1).contains("旧正文二") {
+            errors.append("replaceRemoteChapter 替换或后续偏移异常: body0=\(replaceEngine.chapterBody(at: 0)) body1=\(replaceEngine.chapterBody(at: 1))")
+        }
+
+        // 11 & 12. JSON 搜索自定义字段选择器 + 多页页码型目录并发抓取顺序
+        let asyncPhase3 = finishAsync { () -> ([CatalogBook], [String]) in
+            let stubConfig = URLSessionConfiguration.ephemeral
+            stubConfig.protocolClasses = [CatalogURLStub.self]
+            let stubSession = URLSession(configuration: stubConfig)
+            defer { stubSession.invalidateAndCancel() }
+
+            var jsonSearchSource = UniversalBookSource(
+                kind: .legado,
+                name: "JSON字段源",
+                sourceURL: "https://jsonfield.test"
+            )
+            jsonSearchSource.searchRule = SourceSearchRule(
+                urlTemplate: "https://jsonfield.test/api/search?q={{key}}&p={{page}}",
+                listSelector: "$.payload.rows",
+                nameSelector: "$.book_name",
+                authorSelector: "$.writer",
+                detailURLSelector: "$.article_id",
+                coverSelector: "$.img_url",
+                lastChapterSelector: "$.last_chap"
+            )
+
+            var pagedTOCSource = UniversalBookSource(
+                kind: .xiangse,
+                name: "并发页码目录源",
+                sourceURL: "https://pagedtoc6.test"
+            )
+            pagedTOCSource.tocRule = SourceTocRule(
+                listSelector: "//div[@id='list']//a",
+                nameSelector: "text",
+                urlSelector: "href",
+                tocRequestTemplate: "https://pagedtoc6.test/toc/p%@pageIndex"
+            )
+
+            CatalogURLStub.setRoutes([
+                "/api/search": (200, Data(#"{"payload":{"rows":[{"article_id":"/book/777","book_name":"诡秘之主","writer":"爱潜水的乌贼","img_url":"https://jsonfield.test/c/777.jpg","last_chap":"第100章 终章"}]}}"#.utf8)),
+                "/book/9": (200, Data("<html><body><h1>并发书</h1></body></html>".utf8)),
+                "/toc/p1": (200, Data("<div id=\"list\"><a href=\"/c/1.html\">第1章</a><a href=\"/c/2.html\">第2章</a></div>".utf8))
+            ])
+            let searchCat = RuleBasedBookCatalog(recordID: "jsonfield", source: jsonSearchSource, session: stubSession)
+            let searchHits = try await searchCat.search(query: "诡秘")
+
+            CatalogURLStub.setRoutes([
+                "/book/9": (200, Data("<html><body><h1>并发书</h1></body></html>".utf8)),
+                "/toc/p1": (200, Data("<div id=\"list\"><a href=\"/c/1.html\">第1章</a></div>".utf8)),
+                "/toc/p2": (200, Data("<div id=\"list\"><a href=\"/c/2.html\">第2章</a></div>".utf8)),
+                "/toc/p3": (200, Data("<div id=\"list\"><a href=\"/c/3.html\">第3章</a></div>".utf8)),
+                "/toc/p4": (200, Data("<div id=\"list\"><a href=\"/c/4.html\">第4章</a></div>".utf8)),
+                "/toc/p5": (200, Data("<div id=\"list\"><a href=\"/c/5.html\">第5章</a></div>".utf8)),
+                "/toc/p6": (200, Data("<div id=\"list\"></div>".utf8))
+            ])
+            let pagedCat = RuleBasedBookCatalog(recordID: "pagedtoc6", source: pagedTOCSource, session: stubSession)
+            let toc = try await pagedCat.fetchTOC(bookID: "https://pagedtoc6.test/book/9")
+            return (searchHits, toc.chapters.map(\.title))
+        }
+        switch asyncPhase3 {
+        case .failure(let error):
+            errors.append("第三阶段异步规则自检失败: \(error)")
+        case .success(let out):
+            if out.0.count != 1 || out.0[0].title != "诡秘之主" || out.0[0].author != "爱潜水的乌贼" || out.0[0].latestChapter != "第100章 终章" || out.0[0].coverURL != "https://jsonfield.test/c/777.jpg" {
+                errors.append("JSON 搜索自定义字段解析异常: \(out.0)")
+            }
+            if out.1 != ["第1章", "第2章", "第3章", "第4章", "第5章"] {
+                errors.append("并发页码目录顺序或完整性异常: \(out.1)")
+            }
+        }
+
+        // 13. SourcePerformanceStore.prioritize 动态优先调度
+        SourcePerformanceStore.reset()
+        defer { SourcePerformanceStore.reset() }
+        let fast = SwitchableSource(id: "fast", name: "快源", icon: "", note: "", group: "", host: "fast.test", source: UniversalBookSource(id: "fast", kind: .doudou, name: "快源", sourceURL: "https://fast.test", weight: 100))
+        let slow = SwitchableSource(id: "slow", name: "慢源", icon: "", note: "", group: "", host: "slow.test", source: UniversalBookSource(id: "slow", kind: .doudou, name: "慢源", sourceURL: "https://slow.test", weight: 100))
+        let dead = SwitchableSource(id: "dead", name: "死源", icon: "", note: "", group: "", host: "dead.test", source: UniversalBookSource(id: "dead", kind: .doudou, name: "死源", sourceURL: "https://dead.test", weight: 999))
+        SourcePerformanceStore.recordSuccess(sourceID: "fast", latencyMs: 250)
+        SourcePerformanceStore.recordSuccess(sourceID: "slow", latencyMs: 6000)
+        SourcePerformanceStore.recordFailure(sourceID: "dead")
+        SourcePerformanceStore.recordFailure(sourceID: "dead")
+        SourcePerformanceStore.recordFailure(sourceID: "dead")
+        let prioritized = SourcePerformanceStore.prioritize([dead, slow, fast]).map(\.id)
+        if prioritized != ["fast", "slow", "dead"] {
+            errors.append("SourcePerformanceStore.prioritize 排序异常: \(prioritized)")
+        }
     }
 }

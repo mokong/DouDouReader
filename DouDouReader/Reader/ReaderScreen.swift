@@ -164,7 +164,9 @@ struct ReaderScreen: View {
     @State private var catalogGeneration = 0
     @State private var catalogFailedIndex: Int?
     @State private var readerGeneration = 0
-    @State private var chapterFetchInFlight = false
+    @State private var inFlightChapterTasks: [Int: Task<Bool, Never>] = [:]
+    @State private var inFlightChapterTaskIDs: [Int: UUID] = [:]
+    @State private var inFlightPrefetchIndices: Set<Int> = []
     /// 打开书时解析一次的目录执行器，翻章复用；换源（remoteSourceID 变化）时自动重建。
     @State private var cachedCatalog: IncrementalBookCatalog?
     @State private var cachedCatalogSourceID: String?
@@ -196,6 +198,10 @@ struct ReaderScreen: View {
     @State private var brightnessGestureActive = false
     @State private var startBrightness: Double = 1.0
     @State private var brightnessHUDTask: Task<Void, Never>?
+    @State private var statusHUDMessage: String?
+    @State private var statusHUDTask: Task<Void, Never>?
+    @State private var verticalScrollCommandID: UUID?
+    @State private var verticalScrollCommandDelta: Int = 0
     #if os(iOS)
     @State private var savedSystemBrightness: CGFloat?
     #endif
@@ -249,6 +255,11 @@ struct ReaderScreen: View {
             cacheGeneration += 1
             cacheTask?.cancel()
             brightnessHUDTask?.cancel()
+            statusHUDTask?.cancel()
+            inFlightChapterTasks.values.forEach { $0.cancel() }
+            inFlightChapterTasks.removeAll()
+            inFlightChapterTaskIDs.removeAll()
+            inFlightPrefetchIndices.removeAll()
             #if os(iOS)
             if let saved = savedSystemBrightness {
                 Self.activeScreen?.brightness = saved
@@ -315,6 +326,8 @@ struct ReaderScreen: View {
                     scrubHUD(engine, theme: theme)
                 } else if brightnessGestureActive {
                     brightnessHUD
+                } else if let statusHUDMessage {
+                    statusHUD(statusHUDMessage)
                 }
             }
             .overlay(alignment: .leading) {
@@ -356,7 +369,12 @@ struct ReaderScreen: View {
                     isEnabled: settings.volumeKeyPaging,
                     isSuspended: engine.speech.isActive
                 ) { delta in
-                    engine.go(delta: delta)
+                    if settings.pageMode == .vertical {
+                        verticalScrollCommandDelta = delta
+                        verticalScrollCommandID = UUID()
+                    } else {
+                        engine.go(delta: delta)
+                    }
                 }
             }
             #endif
@@ -382,8 +400,14 @@ struct ReaderScreen: View {
         .onChange(of: settings.keepScreenOn) { _, _ in updateIdleTimer() }
         // 预取触发放在 reader 主视图上：bottomPanel 仅在工具栏可见时存在，
         // 放在那里会导致默认隐藏工具栏时章末不预取。prefetchedRemoteIndices 保证同一章不重复并发。
-        .onChange(of: engine.position) { _, _ in
+        .onChange(of: engine.position) { oldPos, newPos in
             prefetchNextChapterIfNeeded(engine: engine)
+            if settings.pageMode == .vertical && engine.isAutoReading,
+               newPos.chapterIndex == oldPos.chapterIndex,
+               newPos.pageIndex != oldPos.pageIndex {
+                verticalScrollCommandDelta = newPos.pageIndex > oldPos.pageIndex ? 1 : -1
+                verticalScrollCommandID = UUID()
+            }
         }
         .onChange(of: engine.showsChrome) { _, shown in
             if !shown {
@@ -521,6 +545,8 @@ struct ReaderScreen: View {
                 theme: theme,
                 safeTop: safeTop,
                 safeBottom: safeBottom,
+                scrollCommandID: verticalScrollCommandID,
+                scrollCommandDelta: verticalScrollCommandDelta,
                 onSearchSelectedText: { query in
                     searchInitialQuery = query
                     showSearch = true
@@ -662,6 +688,17 @@ struct ReaderScreen: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 4) {
+                if canSwitchSource {
+                    Button {
+                        Task { await forceRefreshCurrentChapter(engine: engine) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("刷新本章")
+                }
+
                 Button {
                     searchInitialQuery = ""
                     showSearch = true
@@ -1039,6 +1076,28 @@ struct ReaderScreen: View {
     }
 
     @ViewBuilder
+    private func statusHUD(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 14, weight: .medium))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+            .transition(.opacity)
+            .allowsHitTesting(false)
+    }
+
+    private func showStatusHUD(_ message: String) {
+        statusHUDTask?.cancel()
+        statusHUDMessage = message
+        statusHUDTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            statusHUDMessage = nil
+        }
+    }
+
+    @ViewBuilder
     private func barItemContent(title: String, systemImage: String) -> some View {
         VStack(spacing: 3) {
             Image(systemName: systemImage)
@@ -1062,6 +1121,9 @@ struct ReaderScreen: View {
             }
             Button("书签") { showBookmarks = true }
             if canSwitchSource {
+                Button("刷新本章") {
+                    Task { await forceRefreshCurrentChapter(engine: engine) }
+                }
                 Button("换源") {
                     presentSourceSwitch(preferring: engine.currentChapter?.title ?? book.currentChapterTitle)
                 }
@@ -1558,45 +1620,67 @@ struct ReaderScreen: View {
 
     private func prefetchBufferChaptersIfNeeded(engine: ReaderEngine) {
         guard !book.remoteBookID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard !chapterFetchInFlight else { return }
         let chapterIndex = engine.position.chapterIndex
         guard engine.chapters.indices.contains(chapterIndex) else { return }
         let currentRemote = engine.chapters[chapterIndex].remoteIndex
+        guard currentRemote >= 0 else { return }
         let remoteList = resolveRemoteChapters()
         guard !remoteList.isEmpty else { return }
 
-        // 优先预取当前阅读章的下一章 (currentRemote + 1)，若已存在则继续预取下一章 (currentRemote + 2)，保证平滑缓冲区
-        let candidates = [currentRemote + 1, currentRemote + 2]
-        for targetRemote in candidates {
-            guard targetRemote < remoteList.count else { break }
+        let upper = min(remoteList.count - 1, currentRemote + settings.prefetchChapterCount)
+        guard currentRemote + 1 <= upper else { return }
+
+        for targetRemote in (currentRemote + 1)...upper {
+            guard inFlightPrefetchIndices.count < 2 else { break }
             guard !engine.chapters.contains(where: { $0.remoteIndex == targetRemote }) else { continue }
             guard !prefetchedRemoteIndices.contains(targetRemote) else { continue }
+            guard inFlightChapterTasks[targetRemote] == nil else { continue }
 
             prefetchedRemoteIndices.insert(targetRemote)
-            Task {
-                let success = await loadRemoteChapter(targetRemote, into: engine, jumpAfter: false, generation: nil, reportFailure: false)
+            inFlightPrefetchIndices.insert(targetRemote)
+            Task { @MainActor in
+                defer { inFlightPrefetchIndices.remove(targetRemote) }
+                let success = await loadRemoteChapter(
+                    targetRemote,
+                    into: engine,
+                    jumpAfter: false,
+                    generation: nil,
+                    reportFailure: false
+                )
                 if !success {
                     // 预取失败时从集合移除，后续翻页或阅读时可再次尝试
                     prefetchedRemoteIndices.remove(targetRemote)
                 }
             }
-            break // 每次启动一个任务，下载完成后会链式触发下一个
         }
     }
 
-    /// 只下载目录里的这一章。目录跳转和章节交界共用，避免同时抓同一章。
+    /// 只下载目录里的这一章。按远端章节下标去重并发，不再使用全局阻塞锁。
     /// reportFailure 为 false 时只给缓存用：失败不把当前页标成加载失败，也不写目录错误。
-    /// allowConcurrent 为 true 时（全本缓存多 worker）跳过全书串行闸门，网络层并发落盘仍走逐章 upsert。
+    /// allowConcurrent 为 true 时（全本缓存多 worker）跳过逐章 modelContext.save()。
     private func loadRemoteChapter(
         _ index: Int,
         into engine: ReaderEngine,
         jumpAfter: Bool,
         generation: Int? = nil,
         reportFailure: Bool = true,
-        allowConcurrent: Bool = false
+        allowConcurrent: Bool = false,
+        forceRefresh: Bool = false
     ) async -> Bool {
         let ticket = readerGeneration
-        if engine.chapters.contains(where: { $0.remoteIndex == index }) {
+
+        if jumpAfter {
+            let maxDistance = settings.prefetchChapterCount + 2
+            for (remoteIdx, task) in inFlightChapterTasks where abs(remoteIdx - index) > maxDistance {
+                task.cancel()
+                inFlightChapterTasks.removeValue(forKey: remoteIdx)
+                inFlightChapterTaskIDs.removeValue(forKey: remoteIdx)
+                inFlightPrefetchIndices.remove(remoteIdx)
+                prefetchedRemoteIndices.remove(remoteIdx)
+            }
+        }
+
+        if !forceRefresh, engine.chapters.contains(where: { $0.remoteIndex == index }) {
             if jumpAfter {
                 engine.jumpToRemote(index)
             } else if engine.position.boundaryRemote == index,
@@ -1606,40 +1690,14 @@ struct ReaderScreen: View {
             }
             return true
         }
-        if !allowConcurrent {
-            var waited = 0
-            while chapterFetchInFlight {
-                if Task.isCancelled { return false }
-                if readerGeneration != ticket {
-                    if reportFailure { engine.noteNextChapterFailed() }
-                    return false
-                }
-                if let generation, generation != catalogGeneration { return false }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                waited += 50_000_000
-                // 闸门超过 3 秒未释放（可能上一次异常退出没清），强制继续，避免重试死等。
-                if waited > 3_000_000_000 {
-                    chapterFetchInFlight = false
-                    break
-                }
-            }
-        }
-        if engine.chapters.contains(where: { $0.remoteIndex == index }) {
-            if jumpAfter { engine.jumpToRemote(index) }
-            return true
-        }
-        if !allowConcurrent {
-            chapterFetchInFlight = true
-        }
-        defer {
-            if !allowConcurrent { chapterFetchInFlight = false }
-        }
+
         if readerGeneration != ticket {
             if reportFailure { engine.noteNextChapterFailed() }
             return false
         }
         if Task.isCancelled { return false }
         if let generation, generation != catalogGeneration { return false }
+
         let chapters = resolveRemoteChapters()
         guard chapters.indices.contains(index) else {
             guard reportFailure else { return false }
@@ -1647,8 +1705,10 @@ struct ReaderScreen: View {
             engine.noteNextChapterFailed()
             return false
         }
+
         // 发起网络请求前先检查磁盘单章缓存，命中则零网络秒开
-        if let cached = StoredChapters.loadSingle(fileName: book.fileName, index: index),
+        if !forceRefresh,
+           let cached = StoredChapters.loadSingle(fileName: book.fileName, index: index),
            engine.insertRemoteChapter(remoteIndex: index, title: cached.title, body: cached.body) {
             diskCachedIndices.insert(index)
             if jumpAfter, generation == nil || generation == catalogGeneration {
@@ -1658,63 +1718,119 @@ struct ReaderScreen: View {
             }
             return true
         }
+
+        // 同下标已有在途任务时直接复用，不重复请求、不被其他章节阻塞
+        if !forceRefresh, let existingTask = inFlightChapterTasks[index] {
+            let ok = await existingTask.value
+            if ok {
+                if jumpAfter, generation == nil || generation == catalogGeneration {
+                    if engine.chapters.contains(where: { $0.remoteIndex == index }) {
+                        engine.jumpToRemote(index)
+                    }
+                } else if !jumpAfter,
+                          engine.position.boundaryRemote == index,
+                          let engineIndex = engine.chapters.firstIndex(where: { $0.remoteIndex == index }) {
+                    engine.adopt(position: ReaderPosition(chapterIndex: engineIndex, pageIndex: 0))
+                }
+            } else if reportFailure, readerGeneration == ticket {
+                engine.noteNextChapterFailed()
+            }
+            return ok
+        }
+
+        if forceRefresh {
+            inFlightChapterTasks.removeValue(forKey: index)?.cancel()
+            inFlightChapterTaskIDs.removeValue(forKey: index)
+        }
+
         if generation != nil {
             let rawTitle = chapters[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = rawTitle.isEmpty ? "第 \(index + 1) 章" : rawTitle
             catalogStatus = "正在加载\(name)"
         }
-        do {
-            let catalog: IncrementalBookCatalog
-            if let cached = cachedCatalog, cachedCatalogSourceID == book.remoteSourceID {
-                catalog = cached
-            } else {
-                let records = (try? modelContext.fetch(FetchDescriptor<SourceRecord>())) ?? []
-                guard let item = BookSourceLibrary.switchable(records: records).first(where: { $0.id == book.remoteSourceID }),
-                      let resolved = BookSourceLibrary.catalog(for: item) as? IncrementalBookCatalog else {
-                    throw SourceError.unreachable
+
+        let taskID = UUID()
+        inFlightChapterTaskIDs[index] = taskID
+        let task = Task<Bool, Never> { @MainActor in
+            defer {
+                if self.inFlightChapterTaskIDs[index] == taskID {
+                    self.inFlightChapterTaskIDs.removeValue(forKey: index)
+                    self.inFlightChapterTasks.removeValue(forKey: index)
                 }
-                catalog = resolved
-                cachedCatalog = resolved
-                cachedCatalogSourceID = book.remoteSourceID
             }
-            let body = try await catalog.fetchChapterText(url: chapters[index].url)
-            if Task.isCancelled { return false }
-            guard readerGeneration == ticket else {
-                if reportFailure { engine.noteNextChapterFailed() }
+            do {
+                let catalog: IncrementalBookCatalog
+                if let cached = cachedCatalog, cachedCatalogSourceID == book.remoteSourceID {
+                    catalog = cached
+                } else {
+                    let records = (try? modelContext.fetch(FetchDescriptor<SourceRecord>())) ?? []
+                    guard let item = BookSourceLibrary.switchable(records: records).first(where: { $0.id == book.remoteSourceID }),
+                          let resolved = BookSourceLibrary.catalog(for: item) as? IncrementalBookCatalog else {
+                        throw SourceError.unreachable
+                    }
+                    catalog = resolved
+                    cachedCatalog = resolved
+                    cachedCatalogSourceID = book.remoteSourceID
+                }
+                let body = try await catalog.fetchChapterText(url: chapters[index].url)
+                if Task.isCancelled { return false }
+                guard readerGeneration == ticket else {
+                    if reportFailure { engine.noteNextChapterFailed() }
+                    return false
+                }
+                let title = chapters[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedTitle = title.isEmpty ? "第\(index + 1)章" : title
+                if forceRefresh {
+                    guard engine.replaceRemoteChapter(remoteIndex: index, title: normalizedTitle, body: body) else {
+                        throw SourceError.emptyBook
+                    }
+                } else {
+                    guard engine.insertRemoteChapter(remoteIndex: index, title: normalizedTitle, body: body) else {
+                        throw SourceError.emptyBook
+                    }
+                }
+                // 只落这一章的正文文件并追加一行索引，不再整写整本正文与整份 sidecar。
+                try StoredChapters.upsert(fileName: book.fileName, index: index, title: normalizedTitle, body: body)
+                diskCachedIndices.insert(index)
+                book.loadedChapterCount = engine.chapters.count
+                book.totalUTF16 = engine.totalUTF16
+                if !allowConcurrent {
+                    try? modelContext.save()
+                }
+                if jumpAfter, generation == nil || generation == catalogGeneration {
+                    engine.jumpToRemote(index)
+                } else if !jumpAfter {
+                    // 下载成功后继续静默预取缓冲区下一章
+                    prefetchBufferChaptersIfNeeded(engine: engine)
+                }
+                return true
+            } catch {
+                guard reportFailure else { return false }
+                engine.noteNextChapterFailed()
+                if generation != nil {
+                    let message = (error as? LocalizedError)?.errorDescription ?? ""
+                    catalogError = message.isEmpty ? "这一章加载失败" : message
+                }
                 return false
             }
-            let title = chapters[index].title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedTitle = title.isEmpty ? "第\(index + 1)章" : title
-            guard engine.insertRemoteChapter(remoteIndex: index, title: normalizedTitle, body: body) else {
-                throw SourceError.emptyBook
-            }
-            // 只落这一章的正文文件并追加一行索引，不再整写整本正文与整份 sidecar。
-            try StoredChapters.upsert(fileName: book.fileName, index: index, title: normalizedTitle, body: body)
-            diskCachedIndices.insert(index)
-            book.loadedChapterCount = engine.chapters.count
-            book.totalUTF16 = engine.totalUTF16
-            if !allowConcurrent {
-                // 这里不算 contentHash：它是整本正文的 SHA256，只有导入本地 TXT 时用来查重，
-                // 而在线书每下一章都重算一遍等于把全书读一次，全在主线程上。
-                // 整本缓存结束/中断时仍会更新它。
-                try? modelContext.save()
-            }
-            if jumpAfter, generation == nil || generation == catalogGeneration {
-                engine.jumpToRemote(index)
-            } else if !jumpAfter {
-                // 下载成功后继续静默预取缓冲区下一章
-                prefetchBufferChaptersIfNeeded(engine: engine)
-            }
-            return true
-        } catch {
-            guard reportFailure else { return false }
-            engine.noteNextChapterFailed()
-            if generation != nil {
-                let message = (error as? LocalizedError)?.errorDescription ?? ""
-                catalogError = message.isEmpty ? "这一章加载失败" : message
-            }
-            return false
         }
+        inFlightChapterTasks[index] = task
+        return await task.value
+    }
+
+    private func forceRefreshCurrentChapter(engine: ReaderEngine) async {
+        guard canSwitchSource else { return }
+        guard let remote = engine.remoteIndex(at: engine.position.chapterIndex), remote >= 0 else { return }
+        showStatusHUD("正在刷新本章…")
+        let ok = await loadRemoteChapter(
+            remote,
+            into: engine,
+            jumpAfter: false,
+            generation: nil,
+            reportFailure: false,
+            forceRefresh: true
+        )
+        showStatusHUD(ok ? "已刷新本章" : "刷新失败，请稍后重试")
     }
 
     private var canSwitchSource: Bool {
@@ -1748,9 +1864,11 @@ struct ReaderScreen: View {
         .tint(theme.text.color)
     }
 
-    /// 章节交界加载失败后的重试：先清掉串行闸门和预取标记，再重置引擎状态并重新下载。
+    /// 章节交界加载失败后的重试：先清掉在途任务和预取标记，再重置引擎状态并重新下载。
     private func retryFailedChapter(_ remote: Int, into engine: ReaderEngine) {
-        chapterFetchInFlight = false
+        inFlightChapterTasks.removeValue(forKey: remote)?.cancel()
+        inFlightChapterTaskIDs.removeValue(forKey: remote)
+        inFlightPrefetchIndices.remove(remote)
         prefetchedRemoteIndices.remove(remote)
         engine.retryCurrentChapter()
     }
@@ -2002,10 +2120,14 @@ private actor CacheIndexWalker {
 }
 
 enum ReaderClock {
-    static func text(_ date: Date) -> String {
+    private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func text(_ date: Date) -> String {
+        formatter.string(from: date)
     }
 }
 

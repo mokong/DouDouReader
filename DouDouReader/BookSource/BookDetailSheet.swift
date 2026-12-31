@@ -1,5 +1,15 @@
 import SwiftUI
 
+/// 搜索/详情中同一本书的候选书源条目，支持详情页原地切源。
+struct BookCandidateSource: Identifiable, Equatable {
+    var id: String { "\(sourceID)\n\(bookID)" }
+    var sourceID: String
+    var sourceName: String
+    var bookID: String
+    var latestChapter: String
+    var coverURL: String
+}
+
 /// 打开网络书之前先看详情和目录，确认后再读第一章。
 struct BookDetailDraft: Identifiable, Equatable {
     var id: String { bookID }
@@ -12,13 +22,15 @@ struct BookDetailDraft: Identifiable, Equatable {
     var bookID: String
     var sourceID: String
     var latestChapter: String
+    var alternateSources: [BookCandidateSource] = []
 }
 
 struct BookDetailSheet: View {
     var draft: BookDetailDraft
     var catalog: (any IncrementalBookCatalog)?
-    var onRead: (OnlineTOC?, Int) async -> String?
-    var onAddToShelf: ((OnlineTOC?) -> Void)? = nil
+    var catalogProvider: ((String) -> (any IncrementalBookCatalog)?)? = nil
+    var onRead: (OnlineTOC?, Int, String, String) async -> String?
+    var onAddToShelf: ((OnlineTOC?, String, String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var toc: OnlineTOC?
@@ -28,6 +40,24 @@ struct BookDetailSheet: View {
     @State private var addedToShelf = false
     @State private var openingIndex: Int?
     @State private var openError: String?
+    @State private var activeSourceID: String
+    @State private var activeBookID: String
+
+    init(
+        draft: BookDetailDraft,
+        catalog: (any IncrementalBookCatalog)?,
+        catalogProvider: ((String) -> (any IncrementalBookCatalog)?)? = nil,
+        onRead: @escaping (OnlineTOC?, Int, String, String) async -> String?,
+        onAddToShelf: ((OnlineTOC?, String, String) -> Void)? = nil
+    ) {
+        self.draft = draft
+        self.catalog = catalog
+        self.catalogProvider = catalogProvider
+        self.onRead = onRead
+        self.onAddToShelf = onAddToShelf
+        self._activeSourceID = State(initialValue: draft.sourceID)
+        self._activeBookID = State(initialValue: draft.bookID)
+    }
 
     private var ascendingChapters: [RemoteChapterRef] {
         guard let toc else { return [] }
@@ -44,7 +74,7 @@ struct BookDetailSheet: View {
                             author: draft.author,
                             badge: draft.category.isEmpty ? "详情" : draft.category,
                             category: draft.category,
-                            coverURL: toc?.coverURL.isEmpty == false ? (toc?.coverURL ?? draft.coverURL) : draft.coverURL
+                            coverURL: resolvedCoverURL
                         )
                         VStack(alignment: .leading, spacing: 6) {
                             Text(toc?.title.isEmpty == false ? (toc?.title ?? draft.title) : draft.title)
@@ -52,10 +82,51 @@ struct BookDetailSheet: View {
                             Text(metaLine)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            if !draft.latestChapter.isEmpty {
-                                Text(draft.latestChapter)
+                            if !resolvedLatestChapter.isEmpty {
+                                Text(resolvedLatestChapter)
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if draft.alternateSources.count > 1 {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("已匹配 \(draft.alternateSources.count) 个书源")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(draft.alternateSources) { candidate in
+                                        let isCurrent = candidate.sourceID == activeSourceID && candidate.bookID == activeBookID
+                                        Button {
+                                            guard !isCurrent else { return }
+                                            activeSourceID = candidate.sourceID
+                                            activeBookID = candidate.bookID
+                                            Task { await loadTOC() }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(candidate.sourceName)
+                                                    .font(.caption.weight(isCurrent ? .semibold : .medium))
+                                                    .lineLimit(1)
+                                                if !candidate.latestChapter.isEmpty {
+                                                    Text(candidate.latestChapter)
+                                                        .font(.caption2)
+                                                        .lineLimit(1)
+                                                        .opacity(0.85)
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .foregroundStyle(isCurrent ? Color.white : Color.primary)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(isCurrent ? Color.accentColor : Color.secondary.opacity(0.12))
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
                         }
                     }
@@ -70,7 +141,7 @@ struct BookDetailSheet: View {
                         if let onAddToShelf {
                             Button {
                                 addedToShelf = true
-                                onAddToShelf(toc)
+                                onAddToShelf(toc, activeSourceID, activeBookID)
                             } label: {
                                 Text(addedToShelf ? "已在书架" : "加入书架")
                                     .font(.headline)
@@ -171,12 +242,39 @@ struct BookDetailSheet: View {
         }
     }
 
+    private var activeCandidate: BookCandidateSource? {
+        draft.alternateSources.first { $0.sourceID == activeSourceID && $0.bookID == activeBookID }
+    }
+
+    private var resolvedCoverURL: String {
+        if let tocCover = toc?.coverURL, !tocCover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return tocCover
+        }
+        if let candidateCover = activeCandidate?.coverURL, !candidateCover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return candidateCover
+        }
+        return draft.coverURL
+    }
+
+    private var resolvedLatestChapter: String {
+        if !ascendingChapters.isEmpty {
+            let picked = LatestChapterLabel.pick(ascendingChapters)
+            if !picked.isEmpty { return picked }
+        }
+        if let candidateLatest = activeCandidate?.latestChapter, !candidateLatest.isEmpty {
+            return candidateLatest
+        }
+        return draft.latestChapter
+    }
+
     private func triggerRead(index: Int) {
         guard openingIndex == nil else { return }
         openingIndex = index
         openError = nil
+        let targetSourceID = activeSourceID
+        let targetBookID = activeBookID
         Task {
-            let err = await onRead(toc, index)
+            let err = await onRead(toc, index, targetSourceID, targetBookID)
             if let err, !err.isEmpty {
                 openError = err
             }
@@ -193,15 +291,24 @@ struct BookDetailSheet: View {
     }
 
     private func loadTOC() async {
-        guard let catalog else {
+        let targetSourceID = activeSourceID
+        let targetBookID = activeBookID
+        loading = true
+        errorText = nil
+        let resolvedCatalog = catalogProvider?(targetSourceID) ?? catalog
+        guard let resolvedCatalog else {
             loading = false
             errorText = "这个书源不能按章阅读"
             return
         }
         do {
-            toc = try await catalog.fetchTOC(bookID: draft.bookID)
+            let loaded = try await resolvedCatalog.fetchTOC(bookID: targetBookID)
+            guard targetSourceID == activeSourceID, targetBookID == activeBookID else { return }
+            toc = loaded
             errorText = nil
         } catch {
+            guard targetSourceID == activeSourceID, targetBookID == activeBookID else { return }
+            toc = nil
             errorText = error.localizedDescription
         }
         loading = false

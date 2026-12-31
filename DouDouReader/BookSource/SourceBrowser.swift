@@ -110,17 +110,17 @@ struct SourceBrowserView: View {
             BookDetailSheet(
                 draft: draft,
                 catalog: activeCatalog as? any IncrementalBookCatalog,
-                onRead: { toc, chapterIndex in
+                onRead: { toc, chapterIndex, _, bookID in
                     await openBookFromDetail(
                         title: draft.title,
                         author: draft.author,
-                        bookID: draft.bookID,
+                        bookID: bookID,
                         coverURL: draft.coverURL,
                         toc: toc,
                         openingIndex: chapterIndex
                     )
                 },
-                onAddToShelf: { toc in
+                onAddToShelf: { toc, _, _ in
                     Task {
                         await addToShelf(draft: draft, toc: toc)
                     }
